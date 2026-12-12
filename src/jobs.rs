@@ -154,6 +154,8 @@ fn server_command(spec: &Spec) -> String {
     )
 }
 
+const HEADROOM_KIB: u64 = 4 * 1024 * 1024;
+
 pub fn command(spec: &Spec) -> String {
     match spec.kind {
         Kind::Bench => format!("llama-bench -m {} {} -o jsonl", quote(&spec.model.path), spec.args),
@@ -166,6 +168,14 @@ pub fn command(spec: &Spec) -> String {
     }
 }
 
+fn need_kib(spec: &Spec) -> Option<u64> {
+    if spec.kind == Kind::Server {
+        return None;
+    }
+    let size = fs::metadata(&spec.model.path).ok()?.len();
+    Some(size / 1024 + HEADROOM_KIB)
+}
+
 fn script(dir: &Path, spec: &Spec) -> String {
     let mut s = format!("cd {}\necho $$ > pid\nprev=''\n", quote(&dir.to_string_lossy()));
     if spec.free {
@@ -176,7 +186,19 @@ fn script(dir: &Path, spec: &Spec) -> String {
         s += "  while allam status | grep -q '\"model_state\":\"\\(loaded\\|unloading\\)\"'; do sleep 1; done\n";
         s += "fi\n";
     }
-    s += &format!("{} > out.jsonl 2>> log\necho $? > exit\n", command(spec));
+    let run = format!("{} > out.jsonl 2>> log\necho $? > exit\n", command(spec));
+    match need_kib(spec) {
+        Some(need) => {
+            s += &format!("avail=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo)\nif [ \"$avail\" -lt {need} ]; then\n");
+            s += &format!(
+                "  echo \"workbench: not enough memory, need {} GiB, available $((avail / 1048576)) GiB\" >> log\n  echo 1 > exit\nelse\n",
+                need / 1048576
+            );
+            s += &run;
+            s += "fi\n";
+        }
+        None => s += &run,
+    }
     if spec.free {
         s += "if [ -n \"$prev\" ]; then echo \"workbench: loading $prev\" >> log; allam load \"$prev\" >> log 2>&1; fi\n";
     }
