@@ -12,6 +12,8 @@
         version = "0.1.0";
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = [ pkgs.sqlite ];
       };
       devShells.aarch64-linux.default = pkgs.mkShell {
         packages = with pkgs; [
