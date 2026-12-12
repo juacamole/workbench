@@ -21,6 +21,8 @@ nix run . -- models                # list models
 Models come from `~/models/models.ini` (served by allam) and `~/lab/models/*.gguf`.
 For `bench` and `batched` on a served model, the job unloads allam's model first and loads
 it again afterwards, because the model only fits in memory once.
+Before `bench` and `batched` start, the job checks `MemAvailable` against the model size plus
+4 GiB and fails with a message in the log when it does not fit.
 
 ## Views
 
