@@ -8,7 +8,7 @@ use std::{
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
-    db::{Db, Measure},
+    db::{Db, Measure, Run},
     jobs::{self, Kind, Model, Spec},
     stats::{self, Stats},
     theme::Theme,
@@ -77,6 +77,13 @@ pub struct App {
     pub stats: Stats,
     pub active: Option<Active>,
     pub message: Option<String>,
+    pub runs: Vec<Run>,
+    pub headline: HashMap<i64, (String, f64)>,
+    pub selected: usize,
+    pub detail: Vec<Measure>,
+    pub mark_a: Option<i64>,
+    pub mark_b: Option<i64>,
+    confirm_delete: Option<i64>,
     stats_rx: Receiver<Stats>,
     last_poll: Instant,
 }
@@ -103,14 +110,82 @@ impl App {
             stats: Stats::default(),
             active: None,
             message: None,
+            runs: Vec::new(),
+            headline: HashMap::new(),
+            selected: 0,
+            detail: Vec::new(),
+            mark_a: None,
+            mark_b: None,
+            confirm_delete: None,
             stats_rx,
             last_poll: Instant::now(),
         };
         app.free = app.default_free();
+        app.reload();
         if let Some(run) = app.db.runs().ok().and_then(|r| r.into_iter().find(|r| r.status == "running")) {
             app.watch(run.id, Kind::from_name(&run.kind).unwrap_or(Kind::Bench), run.model);
         }
         app
+    }
+
+    pub fn reload(&mut self) {
+        self.runs = self.db.runs().unwrap_or_default();
+        self.headline.clear();
+        for run in &self.runs {
+            let ms = self.db.measures(run.id).unwrap_or_default();
+            let pick = ms.iter().find(|m| m.test.starts_with("tg")).or(ms.first());
+            if let Some(m) = pick {
+                self.headline.insert(run.id, (m.test.clone(), m.tps));
+            }
+        }
+        self.selected = self.selected.min(self.runs.len().saturating_sub(1));
+        self.load_detail();
+    }
+
+    fn load_detail(&mut self) {
+        self.detail = match self.runs.get(self.selected) {
+            Some(r) => self.db.measures(r.id).unwrap_or_default(),
+            None => Vec::new(),
+        };
+    }
+
+    pub fn run_by_id(&self, id: i64) -> Option<&Run> {
+        self.runs.iter().find(|r| r.id == id)
+    }
+
+    fn key_results(&mut self, key: KeyEvent) {
+        let Some(id) = self.runs.get(self.selected).map(|r| r.id) else { return };
+        let confirm = self.confirm_delete.take();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.selected = self.selected.saturating_sub(1);
+                self.load_detail();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.selected = (self.selected + 1).min(self.runs.len().saturating_sub(1));
+                self.load_detail();
+            }
+            KeyCode::Char('a') => self.mark_a = Some(id),
+            KeyCode::Char('b') => self.mark_b = Some(id),
+            KeyCode::Char('c') if self.mark_a.is_some() && self.mark_b.is_some() => self.tab = Tab::Compare,
+            KeyCode::Char('h') => self.tab = Tab::History,
+            KeyCode::Char('d') if confirm == Some(id) => {
+                if self.runs[self.selected].status == "running" {
+                    jobs::stop(id);
+                }
+                let _ = self.db.delete_run(id);
+                let _ = fs::remove_dir_all(jobs::job_dir(id));
+                self.mark_a = self.mark_a.filter(|a| *a != id);
+                self.mark_b = self.mark_b.filter(|b| *b != id);
+                self.message = Some(format!("deleted run {id}"));
+                self.reload();
+            }
+            KeyCode::Char('d') => {
+                self.confirm_delete = Some(id);
+                self.message = Some(format!("press d again to delete run {id}"));
+            }
+            _ => {}
+        }
     }
 
     pub fn current_model(&self) -> Option<&Model> {
@@ -167,7 +242,9 @@ impl App {
         }
         if self.last_poll.elapsed().as_millis() >= 500 {
             self.last_poll = Instant::now();
-            jobs::poll(&self.db);
+            if jobs::poll(&self.db) {
+                self.reload();
+            }
             if self.active.as_ref().is_some_and(|a| a.status == "running") {
                 self.refresh_active();
             }
@@ -195,6 +272,7 @@ impl App {
             Ok(id) => {
                 self.message = None;
                 self.watch(id, self.kind, model.name);
+                self.reload();
             }
             Err(e) => self.message = Some(format!("start failed: {e}")),
         }
@@ -251,8 +329,10 @@ impl App {
                 _ => {}
             }
         }
-        if self.tab == Tab::Run {
-            self.key_run(key, ctrl);
+        match self.tab {
+            Tab::Run => self.key_run(key, ctrl),
+            Tab::Results => self.key_results(key),
+            _ => {}
         }
     }
 

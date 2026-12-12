@@ -39,11 +39,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     match app.tab {
         Tab::Run => run(f, app, inner),
+        Tab::Results => results(f, app, inner),
         _ => f.render_widget(Paragraph::new(Span::styled(app.tab.title(), Style::new().fg(t.text))), inner),
     }
 
     let help = match app.tab {
         Tab::Run => "↑↓ field  ←→ change  enter start  ctrl+x stop  ctrl+u clear  ctrl+r reset args  tab switch  ctrl+c quit",
+        Tab::Results => "↑↓ select  a/b mark for compare  c compare  h history  d delete  tab/1-4 switch  q quit",
         _ => "tab/1-4 switch  q quit",
     };
     let line = match &app.message {
@@ -51,6 +53,109 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         None => Line::from(Span::styled(format!(" {help}"), Style::new().fg(t.muted))),
     };
     f.render_widget(Paragraph::new(line), bottom);
+}
+
+fn status_color(t: &Theme, status: &str) -> ratatui::style::Color {
+    match status {
+        "done" => t.green,
+        "failed" => t.red,
+        _ => t.yellow,
+    }
+}
+
+fn results(f: &mut Frame, app: &App, area: Rect) {
+    let t = app.theme;
+    let [list, detail] = Layout::horizontal([Constraint::Percentage(55), Constraint::Min(0)]).spacing(2).areas(area);
+    let rows = app.runs.iter().enumerate().map(|(i, r)| {
+        let mark = match (app.mark_a == Some(r.id), app.mark_b == Some(r.id)) {
+            (true, _) => Span::styled("A", Style::new().fg(t.blue)),
+            (_, true) => Span::styled("B", Style::new().fg(t.magenta)),
+            _ => Span::raw(" "),
+        };
+        let (test, tps) = app
+            .headline
+            .get(&r.id)
+            .map(|(test, tps)| (test.clone(), format!("{tps:.2}")))
+            .unwrap_or_default();
+        let base = if i == app.selected { Style::new().bg(t.raised) } else { Style::new() };
+        Row::new(vec![
+            Cell::from(mark),
+            Cell::from(Span::styled(r.id.to_string(), Style::new().fg(t.muted))),
+            Cell::from(Span::styled(r.started.get(5..16).unwrap_or("").to_string(), Style::new().fg(t.muted))),
+            Cell::from(Span::styled(r.kind.clone(), Style::new().fg(t.text))),
+            Cell::from(Span::styled(r.model.clone(), Style::new().fg(t.text))),
+            Cell::from(Span::styled(r.label.clone(), Style::new().fg(t.accent))),
+            Cell::from(Span::styled(test, Style::new().fg(t.muted))),
+            Cell::from(Line::from(Span::styled(tps, Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Span::styled(r.status.clone(), Style::new().fg(status_color(&t, &r.status)))),
+        ])
+        .style(base)
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(1),
+            Constraint::Length(4),
+            Constraint::Length(11),
+            Constraint::Length(7),
+            Constraint::Min(14),
+            Constraint::Length(12),
+            Constraint::Length(10),
+            Constraint::Length(9),
+            Constraint::Length(7),
+        ],
+    )
+    .header(
+        Row::new(vec!["", "id", "started", "kind", "model", "label", "test", "t/s", "status"])
+            .style(Style::new().fg(t.muted)),
+    )
+    .column_spacing(1);
+    let mut state = ratatui::widgets::TableState::default().with_selected(Some(app.selected));
+    f.render_stateful_widget(table, list, &mut state);
+
+    let Some(run) = app.runs.get(app.selected) else {
+        f.render_widget(Paragraph::new(Span::styled("no runs yet", Style::new().fg(t.muted))), detail);
+        return;
+    };
+    let [head, cmd, table] =
+        Layout::vertical([Constraint::Length(2), Constraint::Length(4), Constraint::Min(0)]).areas(detail);
+    let header = Line::from(vec![
+        Span::styled(format!("run {}", run.id), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  {}  {}  {}", run.kind, run.model, run.started), Style::new().fg(t.text)),
+    ]);
+    f.render_widget(Paragraph::new(header), head);
+    f.render_widget(
+        Paragraph::new(Span::styled(run.command.clone(), Style::new().fg(t.muted))).wrap(Wrap { trim: false }),
+        cmd,
+    );
+    if run.kind == "batched" {
+        f.render_widget(batched_table(&t, &app.detail), table);
+    } else {
+        f.render_widget(measures_table(&t, &app.detail), table);
+    }
+}
+
+fn batched_table<'a>(t: &Theme, ms: &'a [Measure]) -> Table<'a> {
+    let rows = ms.iter().map(|m| {
+        let raw: serde_json::Value = serde_json::from_str(&m.raw).unwrap_or_default();
+        let tg = raw["tg"].as_f64().unwrap_or(1.0).max(1.0);
+        let step = raw["t_tg"].as_f64().unwrap_or(0.0) / tg * 1000.0;
+        Row::new(vec![
+            Cell::from(Span::styled(m.test.clone(), Style::new().fg(t.text))),
+            Cell::from(Line::from(Span::styled(format!("{:.2}", m.tps), Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Line::from(Span::styled(format!("{step:.1}"), Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Line::from(Span::styled(
+                format!("{:.1}", raw["speed_pp"].as_f64().unwrap_or(0.0)),
+                Style::new().fg(t.text),
+            )).right_aligned()),
+        ])
+    });
+    Table::new(
+        rows,
+        [Constraint::Length(22), Constraint::Length(10), Constraint::Length(12), Constraint::Length(10)],
+    )
+    .header(Row::new(vec!["test", "tg t/s", "ms/step", "pp t/s"]).style(Style::new().fg(t.muted)))
+    .column_spacing(2)
 }
 
 pub fn section(t: &Theme, title: &str) -> Block<'static> {
