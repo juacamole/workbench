@@ -1,0 +1,341 @@
+use std::{
+    fs,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use serde_json::Value;
+
+use crate::db::{Db, Measure};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Bench,
+    Batched,
+    Server,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 3] = [Kind::Bench, Kind::Batched, Kind::Server];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Bench => "bench",
+            Kind::Batched => "batched",
+            Kind::Server => "server",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name() == s)
+    }
+
+    pub fn default_args(self) -> &'static str {
+        match self {
+            Kind::Bench => "-ngl 999 -fa on -p 512 -n 128",
+            Kind::Batched => "-ngl 999 -fa on -c 4096 -npp 128 -ntg 64 -npl 1,2,4",
+            Kind::Server => "-n 256 -r 3 -p 'Write a C program that prints the first 20 primes.'",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Model {
+    pub name: String,
+    pub path: String,
+    pub served: bool,
+}
+
+pub struct Spec {
+    pub kind: Kind,
+    pub model: Model,
+    pub args: String,
+    pub label: String,
+    pub free: bool,
+}
+
+pub fn data_dir() -> PathBuf {
+    match std::env::var("WORKBENCH_DATA") {
+        Ok(d) => PathBuf::from(d),
+        Err(_) => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("lab/data"),
+    }
+}
+
+pub fn job_dir(id: i64) -> PathBuf {
+    data_dir().join("jobs").join(id.to_string())
+}
+
+pub fn models() -> Vec<Model> {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let mut out = Vec::new();
+    let ini = fs::read_to_string(home.join("models/models.ini")).unwrap_or_default();
+    let mut section = String::new();
+    for line in ini.lines() {
+        let line = line.trim();
+        if let Some(s) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = s.to_string();
+        } else if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "model" && !section.is_empty() && section != "*" {
+                out.push(Model { name: section.clone(), path: v.trim().to_string(), served: true });
+            }
+        }
+    }
+    if let Ok(dir) = fs::read_dir(home.join("lab/models")) {
+        let mut files: Vec<_> = dir.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for p in files {
+            if p.extension().is_some_and(|e| e == "gguf") {
+                let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                out.push(Model { name, path: p.to_string_lossy().to_string(), served: false });
+            }
+        }
+    }
+    out
+}
+
+pub fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut any = false;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                any = true;
+            }
+            None if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn server_command(spec: &Spec) -> String {
+    let args = split_args(&spec.args);
+    let mut n = 256;
+    let mut reps = 3;
+    let mut prompt = String::from("Hello");
+    let mut i = 0;
+    while i < args.len() {
+        let next = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "-n" => n = next.parse().unwrap_or(n),
+            "-r" => reps = next.parse().unwrap_or(reps),
+            "-p" => prompt = next,
+            _ => {}
+        }
+        i += 2;
+    }
+    let body = serde_json::json!({
+        "model": spec.model.name,
+        "messages": [{ "role": "user", "content": prompt }],
+        "max_tokens": n,
+        "cache_prompt": false,
+    });
+    format!(
+        "for i in $(seq {reps}); do curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d {}; echo; done",
+        quote(&body.to_string())
+    )
+}
+
+pub fn command(spec: &Spec) -> String {
+    match spec.kind {
+        Kind::Bench => format!("llama-bench -m {} {} -o jsonl", quote(&spec.model.path), spec.args),
+        Kind::Batched => format!(
+            "llama-batched-bench -m {} {} --output-format jsonl",
+            quote(&spec.model.path),
+            spec.args
+        ),
+        Kind::Server => server_command(spec),
+    }
+}
+
+fn script(dir: &Path, spec: &Spec) -> String {
+    let mut s = format!("cd {}\necho $$ > pid\nprev=''\n", quote(&dir.to_string_lossy()));
+    if spec.free {
+        s += "if allam status 2>/dev/null | grep -q '\"model_state\":\"loaded\"'; then\n";
+        s += "  prev=$(allam status | sed -n 's/.*\"model\":\"\\([^\"]*\\)\".*/\\1/p')\n";
+        s += "  echo \"workbench: unloading $prev\" >> log\n";
+        s += "  allam unload >> log 2>&1\n";
+        s += "  while allam status | grep -q '\"model_state\":\"\\(loaded\\|unloading\\)\"'; do sleep 1; done\n";
+        s += "fi\n";
+    }
+    s += &format!("{} > out.jsonl 2>> log\necho $? > exit\n", command(spec));
+    if spec.free {
+        s += "if [ -n \"$prev\" ]; then echo \"workbench: loading $prev\" >> log; allam load \"$prev\" >> log 2>&1; fi\n";
+    }
+    s
+}
+
+pub fn start(db: &Db, spec: &Spec) -> std::io::Result<i64> {
+    let cmd = command(spec);
+    let id = db
+        .add_run(spec.kind.name(), &spec.label, &spec.model.name, &cmd)
+        .map_err(std::io::Error::other)?;
+    let dir = job_dir(id);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("run.sh"), script(&dir, spec))?;
+    Command::new("sh")
+        .arg(dir.join("run.sh"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(id)
+}
+
+fn alive(dir: &Path) -> bool {
+    match fs::read_to_string(dir.join("pid")) {
+        Ok(pid) => Path::new("/proc").join(pid.trim()).exists(),
+        Err(_) => true,
+    }
+}
+
+pub fn stop(id: i64) {
+    if let Ok(pid) = fs::read_to_string(job_dir(id).join("pid")) {
+        let _ = Command::new("kill").arg("--").arg(format!("-{}", pid.trim())).status();
+    }
+}
+
+pub fn poll(db: &Db) -> bool {
+    let Ok(runs) = db.runs() else { return false };
+    let mut changed = false;
+    for run in runs.iter().filter(|r| r.status == "running") {
+        let dir = job_dir(run.id);
+        let exit = fs::read_to_string(dir.join("exit")).ok();
+        if exit.is_none() && alive(&dir) {
+            continue;
+        }
+        let ok = exit.as_deref().map(str::trim) == Some("0");
+        let out = fs::read_to_string(dir.join("out.jsonl")).unwrap_or_default();
+        let measures = match Kind::from_name(&run.kind) {
+            Some(Kind::Bench) => parse_bench(&out),
+            Some(Kind::Batched) => parse_batched(&out),
+            Some(Kind::Server) => parse_server(&out),
+            None => Vec::new(),
+        };
+        for m in &measures {
+            let _ = db.add_measure(run.id, m);
+        }
+        let status = if ok && !measures.is_empty() { "done" } else { "failed" };
+        let _ = db.set_status(run.id, status);
+        changed = true;
+    }
+    changed
+}
+
+fn lines(out: &str) -> Vec<Value> {
+    out.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn int(v: &Value, k: &str) -> i64 {
+    v[k].as_i64().unwrap_or(0)
+}
+
+fn num(v: &Value, k: &str) -> f64 {
+    v[k].as_f64().unwrap_or(0.0)
+}
+
+const SWEEP_KEYS: [(&str, &str); 7] = [
+    ("flash_attn", "fa"),
+    ("n_ubatch", "ub"),
+    ("n_batch", "b"),
+    ("type_k", "ctk"),
+    ("type_v", "ctv"),
+    ("n_threads", "t"),
+    ("n_gpu_layers", "ngl"),
+];
+
+pub fn parse_bench(out: &str) -> Vec<Measure> {
+    let rows = lines(out);
+    let varying: Vec<_> = SWEEP_KEYS
+        .iter()
+        .filter(|(k, _)| rows.iter().any(|r| r[*k] != rows[0][*k]))
+        .collect();
+    rows.iter()
+        .map(|r| {
+            let (p, n, d) = (int(r, "n_prompt"), int(r, "n_gen"), int(r, "n_depth"));
+            let mut test = match (p > 0, n > 0) {
+                (true, true) => format!("pp{p}+tg{n}"),
+                (true, false) => format!("pp{p}"),
+                _ => format!("tg{n}"),
+            };
+            if d > 0 {
+                test += &format!(" @d{d}");
+            }
+            for (k, short) in &varying {
+                let v = match &r[*k] {
+                    Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                test += &format!(" {short}={v}");
+            }
+            Measure { test, tps: num(r, "avg_ts"), stddev: num(r, "stddev_ts"), raw: r.to_string() }
+        })
+        .collect()
+}
+
+pub fn parse_batched(out: &str) -> Vec<Measure> {
+    lines(out)
+        .iter()
+        .filter(|r| r.get("pl").is_some())
+        .map(|r| {
+            let (pp, tg, pl) = (int(r, "pp"), int(r, "tg"), int(r, "pl"));
+            Measure {
+                test: format!("B{pl} pp{pp} tg{tg}"),
+                tps: num(r, "speed_tg"),
+                stddev: 0.0,
+                raw: r.to_string(),
+            }
+        })
+        .collect()
+}
+
+fn median_sd(v: &mut Vec<f64>) -> (f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let med = v[v.len() / 2];
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64;
+    (med, var.sqrt())
+}
+
+pub fn parse_server(out: &str) -> Vec<Measure> {
+    let rows: Vec<Value> = lines(out).into_iter().filter(|r| r.get("timings").is_some()).collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let pick = |k: &str| rows.iter().map(|r| num(&r["timings"], k)).collect::<Vec<_>>();
+    let (tg, tg_sd) = median_sd(&mut pick("predicted_per_second"));
+    let (pp, pp_sd) = median_sd(&mut pick("prompt_per_second"));
+    let raw = serde_json::to_string(&rows.iter().map(|r| &r["timings"]).collect::<Vec<_>>()).unwrap_or_default();
+    let mut out = vec![
+        Measure { test: "tg".into(), tps: tg, stddev: tg_sd, raw: raw.clone() },
+        Measure { test: "pp".into(), tps: pp, stddev: pp_sd, raw: raw.clone() },
+    ];
+    let drafted: f64 = pick("draft_n").iter().sum();
+    if drafted > 0.0 {
+        let accepted: f64 = pick("draft_n_accepted").iter().sum();
+        out.push(Measure { test: "draft accept %".into(), tps: accepted / drafted * 100.0, stddev: 0.0, raw });
+    }
+    out
+}
