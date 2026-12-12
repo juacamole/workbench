@@ -1,0 +1,12 @@
+[package]
+name = "workbench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "line_series", "ab_glyph"] }
+ratatui = "0.30.2"
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde_json = "1.0.157"
