@@ -1,6 +1,7 @@
 mod app;
 mod db;
 mod jobs;
+mod stats;
 mod theme;
 mod ui;
 
