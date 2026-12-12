@@ -8,6 +8,7 @@ use ratatui::{
 
 use crate::{
     app::{App, Field, Tab},
+    chart,
     db::Measure,
     theme::Theme,
 };
@@ -40,13 +41,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.tab {
         Tab::Run => run(f, app, inner),
         Tab::Results => results(f, app, inner),
-        _ => f.render_widget(Paragraph::new(Span::styled(app.tab.title(), Style::new().fg(t.text))), inner),
+        Tab::Compare => compare(f, app, inner),
+        Tab::History => history(f, app, inner),
     }
 
     let help = match app.tab {
         Tab::Run => "↑↓ field  ←→ change  enter start  ctrl+x stop  ctrl+u clear  ctrl+r reset args  tab switch  ctrl+c quit",
         Tab::Results => "↑↓ select  a/b mark for compare  c compare  h history  d delete  tab/1-4 switch  q quit",
-        _ => "tab/1-4 switch  q quit",
+        Tab::Compare => "s swap A/B  mark runs with a/b in results  tab/1-4 switch  q quit",
+        Tab::History => "↑↓ test  history of the run selected in results  tab/1-4 switch  q quit",
     };
     let line = match &app.message {
         Some(m) => Line::from(vec![Span::styled(format!(" {m}  "), Style::new().fg(t.yellow)), Span::styled(help, Style::new().fg(t.muted))]),
@@ -156,6 +159,196 @@ fn batched_table<'a>(t: &Theme, ms: &'a [Measure]) -> Table<'a> {
     )
     .header(Row::new(vec!["test", "tg t/s", "ms/step", "pp t/s"]).style(Style::new().fg(t.muted)))
     .column_spacing(2)
+}
+
+fn image(f: &mut Frame, app: &mut App, slot: &'static str, area: Rect, key: String, make: impl FnOnce(u32, u32, u32, u32) -> image::RgbImage) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(picker) = &app.picker else {
+        f.render_widget(Paragraph::new(Span::styled("no graphics", Style::new().fg(app.theme.muted))), area);
+        return;
+    };
+    let key = format!("{key}|{}x{}", area.width, area.height);
+    if app.images.get(slot).is_none_or(|(k, _)| *k != key) {
+        let fs = picker.font_size();
+        let (cw, ch) = (fs.width as u32, fs.height as u32);
+        let img = make(area.width as u32 * cw, area.height as u32 * ch, cw, ch);
+        if let Ok(dir) = std::env::var("WORKBENCH_DUMP") {
+            let _ = img.save(format!("{dir}/{slot}.png"));
+        }
+        match picker.new_protocol(image::DynamicImage::ImageRgb8(img), area.as_size(), ratatui_image::Resize::Fit(None)) {
+            Ok(p) => {
+                app.images.insert(slot, (key, p));
+            }
+            Err(_) => return,
+        }
+    }
+    if let Some((_, p)) = app.images.get(slot) {
+        f.render_widget(ratatui_image::Image::new(p), area);
+    }
+}
+
+fn run_line(t: &Theme, label: &str, color: ratatui::style::Color, run: Option<&crate::db::Run>) -> Line<'static> {
+    match run {
+        Some(r) => Line::from(vec![
+            Span::styled(format!("{label} "), Style::new().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("run {}  ", r.id), Style::new().fg(t.bright)),
+            Span::styled(format!("{}  {}  {}  ", r.kind, r.model, r.started), Style::new().fg(t.text)),
+            Span::styled(r.label.clone(), Style::new().fg(t.accent)),
+        ]),
+        None => Line::from(vec![
+            Span::styled(format!("{label} "), Style::new().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled("not marked", Style::new().fg(t.muted)),
+        ]),
+    }
+}
+
+fn compare(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme;
+    let a = app.mark_a.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
+    let b = app.mark_b.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
+    let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
+    let [la, ca, lb, cb, _] = Layout::vertical([Constraint::Length(1); 5]).areas(head);
+    f.render_widget(Paragraph::new(run_line(&t, "A", t.blue, app.mark_a.and_then(|id| app.run_by_id(id)))), la);
+    f.render_widget(Paragraph::new(Span::styled(a.as_ref().map(|x| x.1.clone()).unwrap_or_default(), Style::new().fg(t.muted))), ca);
+    f.render_widget(Paragraph::new(run_line(&t, "B", t.magenta, app.mark_b.and_then(|id| app.run_by_id(id)))), lb);
+    f.render_widget(Paragraph::new(Span::styled(b.as_ref().map(|x| x.1.clone()).unwrap_or_default(), Style::new().fg(t.muted))), cb);
+    let (Some((a, _)), Some((b, _))) = (a, b) else {
+        f.render_widget(
+            Paragraph::new(Span::styled("mark two runs in results with a and b", Style::new().fg(t.muted))),
+            body,
+        );
+        return;
+    };
+    let ma = app.db.measures(a).unwrap_or_default();
+    let mb = app.db.measures(b).unwrap_or_default();
+    let mut tests: Vec<String> = ma.iter().map(|m| m.test.clone()).collect();
+    for m in &mb {
+        if !tests.contains(&m.test) {
+            tests.push(m.test.clone());
+        }
+    }
+    let find = |ms: &[Measure], test: &str| ms.iter().find(|m| m.test == test).map(|m| (m.tps, m.stddev));
+    let mut bars = Vec::new();
+    let mut rows = Vec::new();
+    for test in &tests {
+        let (va, vb) = (find(&ma, test), find(&mb, test));
+        let fmt = |v: Option<(f64, f64)>| match v {
+            Some((x, sd)) if sd > 0.0 => format!("{x:.2} ±{sd:.1}"),
+            Some((x, _)) => format!("{x:.2}"),
+            None => "-".into(),
+        };
+        let (delta, noise, verdict, vc) = match (va, vb) {
+            (Some((x, sx)), Some((y, sy))) if x > 0.0 && y > 0.0 => {
+                let d = (y - x) / x * 100.0;
+                let n = if sx == 0.0 && sy == 0.0 { 2.0 } else { 200.0 * ((sx / x).powi(2) + (sy / y).powi(2)).sqrt() };
+                let (v, c) = if d.abs() <= n { ("noise", t.muted) } else if d > 0.0 { ("better", t.green) } else { ("worse", t.red) };
+                (d, n, v, c)
+            }
+            _ => (0.0, 0.0, "", t.muted),
+        };
+        bars.push((delta, noise));
+        rows.push(Row::new(vec![
+            Cell::from(Span::styled(test.clone(), Style::new().fg(t.text))),
+            Cell::from(Line::from(Span::styled(fmt(va), Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Line::from(Span::styled(fmt(vb), Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Line::from(Span::styled(if verdict.is_empty() { String::new() } else { format!("{delta:+.1}%") }, Style::new().fg(vc))).right_aligned()),
+            Cell::from(Span::styled(verdict, Style::new().fg(vc))),
+        ]));
+    }
+    let widths = [Constraint::Length(26), Constraint::Length(16), Constraint::Length(16), Constraint::Length(9), Constraint::Length(7)];
+    let table_w: u16 = 26 + 16 + 16 + 9 + 7 + 2 * 4;
+    let [table_area, _, chart_col] =
+        Layout::horizontal([Constraint::Length(table_w), Constraint::Length(3), Constraint::Min(10)]).areas(body);
+    f.render_widget(
+        Table::new(rows, widths)
+            .header(Row::new(vec!["test", "A t/s", "B t/s", "B vs A", ""]).style(Style::new().fg(t.muted)))
+            .column_spacing(2),
+        table_area,
+    );
+    let scale = bars.iter().map(|(d, n)| d.abs().max(*n)).fold(2.0, f64::max) * 1.15;
+    let [scale_row, chart_area] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(chart_col);
+    let w = scale_row.width as usize;
+    let left = format!("-{scale:.0}%");
+    let right = format!("+{scale:.0}%");
+    let mid = w / 2;
+    let mut s = left.clone();
+    s += &" ".repeat(mid.saturating_sub(left.len()));
+    s += "0";
+    s += &" ".repeat(w.saturating_sub(s.chars().count() + right.len()));
+    s += &right;
+    f.render_widget(Paragraph::new(Span::styled(s, Style::new().fg(t.muted))), scale_row);
+    let chart_rect = Rect { height: (bars.len() as u16).min(chart_area.height), ..chart_area };
+    let key = format!("cmp{a}-{b}-{bars:?}");
+    image(f, app, "compare", chart_rect, key, |w, _, _, ch| chart::bars(&t, w, ch, &bars, scale));
+}
+
+fn history(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme;
+    let Some(run) = app.runs.get(app.selected) else {
+        f.render_widget(Paragraph::new(Span::styled("no runs yet", Style::new().fg(t.muted))), area);
+        return;
+    };
+    let (model, kind) = (run.model.clone(), run.kind.clone());
+    let tests: Vec<String> = app.detail.iter().map(|m| m.test.clone()).collect();
+    let [left, right] = Layout::horizontal([Constraint::Length(48), Constraint::Min(0)]).spacing(2).areas(area);
+    let [title, list, points] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(tests.len() as u16 + 1),
+        Constraint::Min(0),
+    ])
+    .areas(left);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("{kind}  "), Style::new().fg(t.text)),
+            Span::styled(model.clone(), Style::new().fg(t.bright)),
+        ])),
+        title,
+    );
+    let lines: Vec<Line> = tests
+        .iter()
+        .enumerate()
+        .map(|(i, test)| {
+            if i == app.history_test {
+                Line::from(vec![Span::styled("› ", Style::new().fg(t.accent)), Span::styled(test.clone(), Style::new().fg(t.bright))])
+            } else {
+                Line::from(Span::styled(format!("  {test}"), Style::new().fg(t.muted)))
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), list);
+    let Some(test) = tests.get(app.history_test).cloned() else { return };
+    let series = app.db.series(&model, &kind, &test).unwrap_or_default();
+    let block = section(&t, "runs");
+    let inner = block.inner(points);
+    f.render_widget(block, points);
+    let rows = series.iter().rev().map(|(id, started, label, tps, sd)| {
+        Row::new(vec![
+            Cell::from(Span::styled(id.to_string(), Style::new().fg(t.muted))),
+            Cell::from(Span::styled(started.get(5..16).unwrap_or("").to_string(), Style::new().fg(t.muted))),
+            Cell::from(Span::styled(label.clone(), Style::new().fg(t.accent))),
+            Cell::from(Line::from(Span::styled(format!("{tps:.2}"), Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Span::styled(if *sd > 0.0 { format!("±{sd:.1}") } else { String::new() }, Style::new().fg(t.muted))),
+        ])
+    });
+    f.render_widget(
+        Table::new(rows, [Constraint::Length(4), Constraint::Length(11), Constraint::Length(12), Constraint::Length(9), Constraint::Length(7)])
+            .column_spacing(1),
+        inner,
+    );
+    let pts: Vec<(f64, f64)> = series.iter().enumerate().map(|(i, s)| (i as f64, s.3)).collect();
+    let labels: Vec<String> = series.iter().map(|s| format!("#{}", s.0)).collect();
+    let [chart_title, chart_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(right);
+    f.render_widget(
+        Paragraph::new(Span::styled(format!("{test}  t/s over runs"), Style::new().fg(t.text))),
+        chart_title,
+    );
+    if pts.is_empty() {
+        return;
+    }
+    let key = format!("hist{model}{kind}{test}{pts:?}");
+    image(f, app, "history", chart_area, key, |w, h, _, ch| chart::line(&t, w, h, ch * 7 / 10, &pts, &labels));
 }
 
 pub fn section(t: &Theme, title: &str) -> Block<'static> {

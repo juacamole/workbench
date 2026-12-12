@@ -6,6 +6,7 @@ use std::{
 };
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui_image::{picker::Picker, protocol::Protocol};
 
 use crate::{
     db::{Db, Measure, Run},
@@ -83,6 +84,9 @@ pub struct App {
     pub detail: Vec<Measure>,
     pub mark_a: Option<i64>,
     pub mark_b: Option<i64>,
+    pub history_test: usize,
+    pub picker: Option<Picker>,
+    pub images: HashMap<&'static str, (String, Protocol)>,
     confirm_delete: Option<i64>,
     stats_rx: Receiver<Stats>,
     last_poll: Instant,
@@ -116,6 +120,9 @@ impl App {
             detail: Vec::new(),
             mark_a: None,
             mark_b: None,
+            history_test: 0,
+            picker: None,
+            images: HashMap::new(),
             confirm_delete: None,
             stats_rx,
             last_poll: Instant::now(),
@@ -143,6 +150,7 @@ impl App {
     }
 
     fn load_detail(&mut self) {
+        self.history_test = 0;
         self.detail = match self.runs.get(self.selected) {
             Some(r) => self.db.measures(r.id).unwrap_or_default(),
             None => Vec::new(),
@@ -332,7 +340,18 @@ impl App {
         match self.tab {
             Tab::Run => self.key_run(key, ctrl),
             Tab::Results => self.key_results(key),
-            _ => {}
+            Tab::Compare => {
+                if key.code == KeyCode::Char('s') {
+                    std::mem::swap(&mut self.mark_a, &mut self.mark_b);
+                }
+            }
+            Tab::History => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => self.history_test = self.history_test.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.history_test = (self.history_test + 1).min(self.detail.len().saturating_sub(1))
+                }
+                _ => {}
+            },
         }
     }
 
