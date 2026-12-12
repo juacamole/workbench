@@ -1,4 +1,5 @@
 mod app;
+mod chart;
 mod db;
 mod jobs;
 mod stats;
@@ -23,6 +24,7 @@ fn main() -> std::io::Result<()> {
     }
     let mut terminal = ratatui::init();
     let mut app = app::App::new(theme::load(), db);
+    app.picker = ratatui_image::picker::Picker::from_query_stdio().ok();
     let result = run(&mut terminal, &mut app);
     ratatui::restore();
     result
