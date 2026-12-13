@@ -15,6 +15,7 @@ pub struct Breakdown {
     pub rest: f64,
     pub context: Option<f64>,
     pub active_gb: f64,
+    pub cpu: Option<f64>,
 }
 
 pub fn breakdown(ms: &[Measure]) -> Option<Breakdown> {
@@ -42,6 +43,7 @@ pub fn breakdown(ms: &[Measure]) -> Option<Breakdown> {
         rest,
         context,
         active_gb,
+        cpu: get("cpu ms per token"),
     })
 }
 
@@ -55,6 +57,9 @@ pub fn verdict(b: &Breakdown) -> Vec<String> {
         "Shaders run well below memory bandwidth. Faster kernels for this model's ops and quant type help. Fixed cost per token (submits, sync, CPU) also lands here."
     }
     .to_string()];
+    if let Some(cpu) = b.cpu.filter(|c| *c >= 0.8 * b.total) {
+        out.insert(0, format!("CPU-bound: the CPU needs {cpu:.1} of {:.1} ms per token, so the GPU waits on it. A faster graph build or fewer CPU threads help.", b.total));
+    }
     if b.overhead.is_none() {
         out.push("Turning fusion off was not measurably slower, so the overhead is lost in the noise and sits inside rest.".into());
     }

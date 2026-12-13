@@ -583,7 +583,7 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(4),
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(6),
+        Constraint::Length(7),
         Constraint::Length(1),
         Constraint::Length(4),
         Constraint::Min(0),
@@ -674,6 +674,9 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
             "shaders slower than bandwidth, plus fixed cost per token".into(),
         ),
     ];
+    if let Some(c) = b.cpu {
+        rows.push(row(t.muted, "cpu", format!("{c:.1} ms"), String::new(), "CPU work per token, all threads; it overlaps the GPU and only costs time near the total".into()));
+    }
     if let Some(c) = b.context {
         rows.push(row(t.blue, "context 4k", format!("{c:+.1} ms"), String::new(), "attention over 4096 tokens of context".into()));
     }

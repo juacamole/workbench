@@ -165,6 +165,8 @@ fn server_command(spec: &Spec) -> String {
 const HEADROOM_KIB: u64 = 4 * 1024 * 1024;
 pub const EXPLAIN_TG: u32 = 64;
 pub const EXPLAIN_DEPTH: u32 = 4096;
+const CPU_SHORT: u32 = 16;
+const CPU_LONG: u32 = 144;
 
 pub fn command(spec: &Spec) -> String {
     match spec.kind {
@@ -204,6 +206,11 @@ fn explain_command(spec: &Spec) -> String {
         format!("{nofusion} {bench} -n {EXPLAIN_TG} -r 3 > nofusion.jsonl"),
         format!("{perf} {bench} -n 2 -r 1 > /dev/null 2> perf.txt"),
         format!("{perf} {nofusion} {bench} -n 2 -r 1 > /dev/null 2> perf-nofusion.txt"),
+        "times > cpu0.txt".into(),
+        format!("{bench} -n {CPU_SHORT} -r 3 > /dev/null"),
+        "times > cpu1.txt".into(),
+        format!("{bench} -n {CPU_LONG} -r 3 > /dev/null"),
+        "times > cpu2.txt".into(),
         sanity_command(spec),
     ]
     .join(" && ")
@@ -396,6 +403,18 @@ fn parse_explain(read: &dyn Fn(&str) -> String) -> Vec<Measure> {
         }
     };
     fact("dispatches", dispatches(&read("perf.txt")));
+    let cpu = |f: &str| -> Option<f64> {
+        let text = read(f);
+        let line = text.lines().nth(1)?;
+        line.split_whitespace().map(|w| {
+            let (m, s) = w.strip_suffix('s')?.split_once('m')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        }).sum()
+    };
+    if let (Some(a), Some(b), Some(c)) = (cpu("cpu0.txt"), cpu("cpu1.txt"), cpu("cpu2.txt")) {
+        let per_token = ((c - b) - (b - a)) / ((CPU_LONG - CPU_SHORT) * 3) as f64 * 1000.0;
+        fact("cpu ms per token", Some(per_token).filter(|v| *v > 0.0));
+    }
     fact("dispatches no fusion", dispatches(&read("perf-nofusion.txt")));
     fact("active GB", read("active").trim().parse::<f64>().ok().filter(|b| *b > 0.0).map(|b| b / 1e9));
     out
