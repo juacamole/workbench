@@ -9,7 +9,7 @@
     in {
       packages.aarch64-linux.default = pkgs.rustPlatform.buildRustPackage {
         pname = "workbench";
-        version = "1.1.0";
+        version = "1.2.0";
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = [ pkgs.pkg-config ];
