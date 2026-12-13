@@ -123,8 +123,21 @@ fn results(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new(Span::styled("no runs yet", Style::new().fg(t.muted))), detail);
         return;
     };
-    let [head, cmd, table] =
-        Layout::vertical([Constraint::Length(2), Constraint::Length(4), Constraint::Min(0)]).areas(detail);
+    let env_lines: Vec<&str> = run.env.lines().collect();
+    let [head, cmd, table, env] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(4),
+        Constraint::Min(0),
+        Constraint::Length(if env_lines.is_empty() { 0 } else { env_lines.len() as u16 + 1 }),
+    ])
+    .areas(detail);
+    let block = section(&t, "environment");
+    let inner = block.inner(env);
+    f.render_widget(block, env);
+    f.render_widget(
+        Paragraph::new(env_lines.iter().map(|l| Line::from(Span::styled(l.to_string(), Style::new().fg(t.muted)))).collect::<Vec<_>>()),
+        inner,
+    );
     let header = Line::from(vec![
         Span::styled(format!("run {}", run.id), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
         Span::styled(format!("  {}  {}  {}", run.kind, run.model, run.started), Style::new().fg(t.text)),
@@ -212,7 +225,16 @@ fn compare(f: &mut Frame, app: &mut App, area: Rect) {
     let a = app.mark_a.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
     let b = app.mark_b.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
     let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
-    let [la, ca, lb, cb, _] = Layout::vertical([Constraint::Length(1); 5]).areas(head);
+    let [la, ca, lb, cb, envl] = Layout::vertical([Constraint::Length(1); 5]).areas(head);
+    if let (Some(ra), Some(rb)) = (app.mark_a.and_then(|id| app.run_by_id(id)), app.mark_b.and_then(|id| app.run_by_id(id))) {
+        let diff = crate::jobs::env_diff(&ra.env, &rb.env);
+        let line = if diff.is_empty() {
+            Span::styled("same environment", Style::new().fg(t.muted))
+        } else {
+            Span::styled(format!("environment differs: {}", diff.join(", ")), Style::new().fg(t.yellow))
+        };
+        f.render_widget(Paragraph::new(line), envl);
+    }
     f.render_widget(Paragraph::new(run_line(&t, "A", t.blue, app.mark_a.and_then(|id| app.run_by_id(id)))), la);
     f.render_widget(Paragraph::new(Span::styled(a.as_ref().map(|x| x.1.clone()).unwrap_or_default(), Style::new().fg(t.muted))), ca);
     f.render_widget(Paragraph::new(run_line(&t, "B", t.magenta, app.mark_b.and_then(|id| app.run_by_id(id)))), lb);
@@ -295,7 +317,7 @@ fn history(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let (model, kind) = (run.model.clone(), run.kind.clone());
     let tests: Vec<String> = app.detail.iter().map(|m| m.test.clone()).collect();
-    let [left, right] = Layout::horizontal([Constraint::Length(48), Constraint::Min(0)]).spacing(2).areas(area);
+    let [left, right] = Layout::horizontal([Constraint::Length(76), Constraint::Min(0)]).spacing(2).areas(area);
     let [title, list, points] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(tests.len() as u16 + 1),
@@ -326,17 +348,23 @@ fn history(f: &mut Frame, app: &mut App, area: Rect) {
     let block = section(&t, "runs");
     let inner = block.inner(points);
     f.render_widget(block, points);
-    let rows = series.iter().rev().map(|(id, started, label, tps, sd)| {
+    let changed: Vec<String> = series
+        .iter()
+        .enumerate()
+        .map(|(i, s)| if i == 0 { String::new() } else { crate::jobs::env_diff(&series[i - 1].5, &s.5).join(", ") })
+        .collect();
+    let rows = series.iter().zip(&changed).rev().map(|((id, started, label, tps, sd, _), changed)| {
         Row::new(vec![
             Cell::from(Span::styled(id.to_string(), Style::new().fg(t.muted))),
             Cell::from(Span::styled(started.get(5..16).unwrap_or("").to_string(), Style::new().fg(t.muted))),
             Cell::from(Span::styled(label.clone(), Style::new().fg(t.accent))),
             Cell::from(Line::from(Span::styled(format!("{tps:.2}"), Style::new().fg(t.bright))).right_aligned()),
             Cell::from(Span::styled(if *sd > 0.0 { format!("±{sd:.1}") } else { String::new() }, Style::new().fg(t.muted))),
+            Cell::from(Span::styled(changed.clone(), Style::new().fg(t.yellow))),
         ])
     });
     f.render_widget(
-        Table::new(rows, [Constraint::Length(4), Constraint::Length(11), Constraint::Length(12), Constraint::Length(9), Constraint::Length(7)])
+        Table::new(rows, [Constraint::Length(4), Constraint::Length(11), Constraint::Length(12), Constraint::Length(9), Constraint::Length(7), Constraint::Min(0)])
             .column_spacing(1),
         inner,
     );

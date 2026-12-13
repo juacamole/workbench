@@ -233,7 +233,7 @@ fn script(dir: &Path, spec: &Spec) -> String {
 pub fn start(db: &Db, spec: &Spec) -> std::io::Result<i64> {
     let cmd = command(spec);
     let id = db
-        .add_run(spec.kind.name(), &spec.label, &spec.model.name, &cmd)
+        .add_run(spec.kind.name(), &spec.label, &spec.model.name, &cmd, &fingerprint(spec.kind))
         .map_err(std::io::Error::other)?;
     let dir = job_dir(id);
     fs::create_dir_all(&dir)?;
@@ -252,7 +252,64 @@ pub fn start(db: &Db, spec: &Spec) -> std::io::Result<i64> {
     Ok(id)
 }
 
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::var("PATH").ok()?.split(':').map(|d| Path::new(d).join(name)).find(|p| p.exists())
+}
+
+fn store_name(path: &Path) -> Option<String> {
+    let real = fs::canonicalize(path).ok()?;
+    let entry = real.strip_prefix("/nix/store").ok()?.components().next()?.as_os_str().to_string_lossy().to_string();
+    let (hash, name) = entry.split_once('-')?;
+    Some(format!("{name} ({})", &hash[..8.min(hash.len())]))
+}
+
+pub fn fingerprint(kind: Kind) -> String {
+    let mut out = Vec::new();
+    if let Some(name) = which("llama-bench").and_then(|p| store_name(&p)) {
+        out.push(format!("llama.cpp={name}"));
+    }
+    let icd = fs::read_to_string("/run/opengl-driver/share/vulkan/icd.d/asahi_icd.aarch64.json").unwrap_or_default();
+    if let Some(lib) = icd.split('"').find(|s| s.starts_with("/nix/store/")) {
+        if let Some(name) = store_name(Path::new(lib)) {
+            out.push(format!("mesa={name}"));
+        }
+    }
+    if let Ok(k) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        out.push(format!("kernel={}", k.trim()));
+    }
+    let mut vars: Vec<String> = std::env::vars()
+        .filter(|(k, _)| ["GGML_", "LLAMA_", "HK_"].iter().any(|p| k.starts_with(p)))
+        .map(|(k, v)| format!("env {k}={v}"))
+        .collect();
+    vars.sort();
+    out.extend(vars);
+    if kind == Kind::Server {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let conf = fs::read_to_string(home.join(".config/allam/allam.conf")).unwrap_or_default();
+        for line in conf.lines() {
+            if let Some(v) = line.trim().strip_prefix("env").map(str::trim).and_then(|s| s.strip_prefix('=')) {
+                out.push(format!("allam {}", v.trim()));
+            }
+        }
+    }
+    out.join("\n")
+}
+
+pub fn env_diff(a: &str, b: &str) -> Vec<String> {
+    let parse = |s: &str| -> Vec<(String, String)> {
+        s.lines().map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or((l.to_string(), String::new()))).collect()
+    };
+    let (pa, pb) = (parse(a), parse(b));
+    let mut keys: Vec<String> = pa.iter().chain(&pb).map(|(k, _)| k.clone()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|k| pa.iter().find(|(x, _)| x == k).map(|p| &p.1) != pb.iter().find(|(x, _)| x == k).map(|p| &p.1))
+        .collect()
+}
+
 fn alive(dir: &Path) -> bool {
+
     match fs::read_to_string(dir.join("pid")) {
         Ok(pid) => Path::new("/proc").join(pid.trim()).exists(),
         Err(_) => true,
