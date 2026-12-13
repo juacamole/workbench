@@ -10,7 +10,7 @@ use crate::{
     app::{App, Field, Tab},
     chart,
     db::Measure,
-    explain::{self, BANDWIDTH_GBS},
+    explain::{self, BANDWIDTH_GBS, PEAK_TFLOPS},
     theme::Theme,
 };
 
@@ -599,14 +599,15 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
     );
     let run = runs[app.explain_sel].clone();
     let ms = app.db.measures(run.id).unwrap_or_default();
-    let [head, total, bar, scale, _, table, _, notes, ops_area] = Layout::vertical([
+    let [head, total, bar, scale, _, table, prompt_area, mtp_area, notes, ops_area] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(2),
         Constraint::Length(4),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(7),
-        Constraint::Length(1),
+        Constraint::Length(4),
+        Constraint::Length(3),
         Constraint::Length(6),
         Constraint::Min(0),
     ])
@@ -711,6 +712,55 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
         .column_spacing(2),
         table,
     );
+    if let Some(p) = explain::prompt(&ms) {
+        let floor = p.compute.max(p.bytes.unwrap_or(0.0));
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("prompt  ", Style::new().fg(t.muted)),
+                Span::styled(format!("{:.1} t/s", p.tps), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  =  {:.2} ms per token", p.total), Style::new().fg(t.text)),
+                Span::styled(format!("    {:.0} % of the hardware limit", floor / p.total * 100.0), Style::new().fg(t.muted)),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    "        floor {:.2} ms: 2 × {:.2} B active params at {PEAK_TFLOPS} TFLOPS{}",
+                    p.compute,
+                    p.params_b,
+                    p.bytes.map(|b| format!(", weights {b:.2} ms per token in a batch of {}", crate::jobs::EXPLAIN_PP)).unwrap_or_default()
+                ),
+                Style::new().fg(t.muted),
+            )),
+        ];
+        if let Some(d) = p.deep_tps {
+            lines.push(Line::from(Span::styled(
+                format!("        at {} tokens of context: {d:.1} t/s ({:+.0} %)", crate::jobs::EXPLAIN_DEPTH, (d / p.tps - 1.0) * 100.0),
+                Style::new().fg(t.muted),
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), Rect { y: prompt_area.y + 1, height: prompt_area.height.saturating_sub(1), ..prompt_area });
+    }
+    let server = app.runs.iter().find(|r| r.kind == "server" && r.model == run.model && r.status == "done").map(|r| r.id);
+    if let Some((sid, m)) = server.and_then(|id| Some((id, explain::mtp(&app.db.measures(id).unwrap_or_default())?))) {
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("mtp     ", Style::new().fg(t.muted)),
+                Span::styled(format!("{:.1} t/s", m.tps), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  =  {:.2}× plain", m.tps / b.tps), Style::new().fg(t.text)),
+                Span::styled(format!("    server run {sid}, {:.0} % of drafts accepted", m.accept * 100.0), Style::new().fg(t.muted)),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    "        {:.2} tokens per step, {:.1} ms per step vs {:.1} ms plain; all drafts accepted: {:.1} t/s",
+                    m.tokens_per_step,
+                    m.step_ms,
+                    b.total,
+                    (1.0 + m.drafts_per_step) / m.step_ms * 1000.0
+                ),
+                Style::new().fg(t.muted),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), mtp_area);
+    }
     let mut lines: Vec<Line> = crate::jobs::health(run.id, &ms)
         .into_iter()
         .map(|h| Line::from(Span::styled(format!("health: {h}"), Style::new().fg(t.yellow))))

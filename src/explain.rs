@@ -1,9 +1,60 @@
 use crate::{
     db::Measure,
-    jobs::{EXPLAIN_DEPTH, EXPLAIN_TG},
+    jobs::{EXPLAIN_DEPTH, EXPLAIN_PP, EXPLAIN_TG},
 };
 
 pub const BANDWIDTH_GBS: f64 = 310.0;
+pub const PEAK_TFLOPS: f64 = 10.6;
+
+pub struct Prompt {
+    pub tps: f64,
+    pub total: f64,
+    pub compute: f64,
+    pub bytes: Option<f64>,
+    pub params_b: f64,
+    pub deep_tps: Option<f64>,
+}
+
+pub struct Mtp {
+    pub tps: f64,
+    pub tokens_per_step: f64,
+    pub drafts_per_step: f64,
+    pub step_ms: f64,
+    pub accept: f64,
+}
+
+pub fn mtp(server: &[Measure]) -> Option<Mtp> {
+    let raw: serde_json::Value = serde_json::from_str(&server.iter().find(|m| m.test == "tg")?.raw).ok()?;
+    let sum = |k: &str| raw.as_array().map(|a| a.iter().filter_map(|t| t[k].as_f64()).sum::<f64>()).unwrap_or(0.0);
+    let (n, ms, drafted, accepted) = (sum("predicted_n"), sum("predicted_ms"), sum("draft_n"), sum("draft_n_accepted"));
+    let steps = n - accepted;
+    if drafted <= 0.0 || steps <= 0.0 || ms <= 0.0 {
+        return None;
+    }
+    Some(Mtp {
+        tps: n / ms * 1000.0,
+        tokens_per_step: n / steps,
+        drafts_per_step: drafted / steps,
+        step_ms: ms / steps,
+        accept: accepted / drafted,
+    })
+}
+
+pub fn prompt(
+ms: &[Measure]) -> Option<Prompt> {
+    let get = |t: &str| ms.iter().find(|m| m.test == t).map(|m| m.tps).filter(|v| *v > 0.0);
+    let pp = format!("pp{EXPLAIN_PP}");
+    let tps = get(&pp)?;
+    let params_b = get("active params B")?;
+    Some(Prompt {
+        tps,
+        total: 1000.0 / tps,
+        compute: 2.0 * params_b * 1e9 / (PEAK_TFLOPS * 1e12) * 1000.0,
+        bytes: get("batch GB").map(|gb| gb / BANDWIDTH_GBS * 1000.0 / EXPLAIN_PP as f64),
+        params_b,
+        deep_tps: get(&format!("{pp} @d{EXPLAIN_DEPTH}")),
+    })
+}
 
 pub struct Breakdown {
     pub tps: f64,

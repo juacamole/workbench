@@ -164,6 +164,7 @@ fn server_command(spec: &Spec) -> String {
 
 const HEADROOM_KIB: u64 = 4 * 1024 * 1024;
 pub const EXPLAIN_TG: u32 = 64;
+pub const EXPLAIN_PP: u32 = 512;
 pub const EXPLAIN_DEPTH: u32 = 4096;
 const CPU_SHORT: u32 = 16;
 const CPU_LONG: u32 = 144;
@@ -202,7 +203,7 @@ fn explain_command(spec: &Spec) -> String {
     let perf = "GGML_VK_PERF_LOGGER=1";
     let nofusion = "GGML_VK_DISABLE_FUSION=1";
     [
-        format!("{bench} -n {EXPLAIN_TG} -r 3 -d 0,{EXPLAIN_DEPTH}"),
+        format!("{bench} -p {EXPLAIN_PP} -n {EXPLAIN_TG} -r 3 -d 0,{EXPLAIN_DEPTH}"),
         format!("{nofusion} {bench} -n {EXPLAIN_TG} -r 3 > nofusion.jsonl"),
         format!("{perf} {bench} -n 2 -r 1 > /dev/null 2> perf.txt"),
         format!("{perf} {nofusion} {bench} -n 2 -r 1 > /dev/null 2> perf-nofusion.txt"),
@@ -266,8 +267,10 @@ pub fn start(db: &Db, spec: &Spec) -> std::io::Result<i64> {
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("run.sh"), script(&dir, spec))?;
     if spec.kind == Kind::Explain {
-        let active = gguf::read(&spec.model.path).map(|g| gguf::active_bytes(&g)).unwrap_or(0);
-        fs::write(dir.join("active"), active.to_string())?;
+        let active = gguf::read(&spec.model.path)
+            .map(|g| format!("{} {} {}", gguf::active_bytes(&g), gguf::active_params(&g), gguf::batch_bytes(&g)))
+            .unwrap_or_default();
+        fs::write(dir.join("active"), active)?;
     }
     Command::new("sh")
         .arg(dir.join("run.sh"))
@@ -453,7 +456,11 @@ fn parse_explain(read: &dyn Fn(&str) -> String) -> Vec<Measure> {
         fact("cpu ms per token", Some(per_token).filter(|v| *v > 0.0));
     }
     fact("dispatches no fusion", dispatches(&read("perf-nofusion.txt")));
-    fact("active GB", read("active").trim().parse::<f64>().ok().filter(|b| *b > 0.0).map(|b| b / 1e9));
+    let active: Vec<f64> = read("active").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    let nth = |i: usize| active.get(i).copied().filter(|v| *v > 0.0).map(|v| v / 1e9);
+    fact("active GB", nth(0));
+    fact("active params B", nth(1));
+    fact("batch GB", nth(2));
     out
 }
 
