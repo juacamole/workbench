@@ -7,23 +7,28 @@ use std::{
 
 use serde_json::Value;
 
-use crate::db::{Db, Measure};
+use crate::{
+    db::{Db, Measure},
+    gguf,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Bench,
     Batched,
     Server,
+    Explain,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::Bench, Kind::Batched, Kind::Server];
+    pub const ALL: [Kind; 4] = [Kind::Bench, Kind::Batched, Kind::Server, Kind::Explain];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::Bench => "bench",
             Kind::Batched => "batched",
             Kind::Server => "server",
+            Kind::Explain => "explain",
         }
     }
 
@@ -35,6 +40,7 @@ impl Kind {
         match self {
             Kind::Bench => "-ngl 999 -fa on -p 512 -n 128",
             Kind::Batched => "-ngl 999 -fa on -c 4096 -npp 128 -ntg 64 -npl 1,2,4",
+            Kind::Explain => "-ngl 999 -fa on",
             Kind::Server => "-n 256 -r 3 -p 'Write a C program that prints the first 20 primes.'",
         }
     }
@@ -155,6 +161,8 @@ fn server_command(spec: &Spec) -> String {
 }
 
 const HEADROOM_KIB: u64 = 4 * 1024 * 1024;
+pub const EXPLAIN_TG: u32 = 64;
+pub const EXPLAIN_DEPTH: u32 = 4096;
 
 pub fn command(spec: &Spec) -> String {
     match spec.kind {
@@ -165,14 +173,31 @@ pub fn command(spec: &Spec) -> String {
             spec.args
         ),
         Kind::Server => server_command(spec),
+        Kind::Explain => explain_command(spec),
     }
+}
+
+fn explain_command(spec: &Spec) -> String {
+    let bench = format!("llama-bench -m {} {} -p 0 -o jsonl", quote(&spec.model.path), spec.args);
+    let perf = "GGML_VK_PERF_LOGGER=1";
+    let nofusion = "GGML_VK_DISABLE_FUSION=1";
+    [
+        format!("{bench} -n {EXPLAIN_TG} -r 3 -d 0,{EXPLAIN_DEPTH}"),
+        format!("{nofusion} {bench} -n {EXPLAIN_TG} -r 3 > nofusion.jsonl"),
+        format!("{perf} {bench} -n 2 -r 1 > /dev/null 2> perf.txt"),
+        format!("{perf} {nofusion} {bench} -n 2 -r 1 > /dev/null 2> perf-nofusion.txt"),
+    ]
+    .join(" && ")
 }
 
 fn need_kib(spec: &Spec) -> Option<u64> {
     if spec.kind == Kind::Server {
         return None;
     }
-    let size = fs::metadata(&spec.model.path).ok()?.len();
+    let size = match gguf::read(&spec.model.path) {
+        Ok(g) => g.tensors.iter().map(|t| t.size).sum(),
+        Err(_) => fs::metadata(&spec.model.path).ok()?.len(),
+    };
     Some(size / 1024 + HEADROOM_KIB)
 }
 
@@ -186,7 +211,7 @@ fn script(dir: &Path, spec: &Spec) -> String {
         s += "  while allam status | grep -q '\"model_state\":\"\\(loaded\\|unloading\\)\"'; do sleep 1; done\n";
         s += "fi\n";
     }
-    let run = format!("{} > out.jsonl 2>> log\necho $? > exit\n", command(spec));
+    let run = format!("{{ {}; }} > out.jsonl 2>> log\necho $? > exit\n", command(spec));
     match need_kib(spec) {
         Some(need) => {
             s += &format!("avail=$(awk '/MemAvailable/ {{print $2}}' /proc/meminfo)\nif [ \"$avail\" -lt {need} ]; then\n");
@@ -213,6 +238,10 @@ pub fn start(db: &Db, spec: &Spec) -> std::io::Result<i64> {
     let dir = job_dir(id);
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("run.sh"), script(&dir, spec))?;
+    if spec.kind == Kind::Explain {
+        let active = gguf::read(&spec.model.path).map(|g| gguf::active_bytes(&g)).unwrap_or(0);
+        fs::write(dir.join("active"), active.to_string())?;
+    }
     Command::new("sh")
         .arg(dir.join("run.sh"))
         .stdin(Stdio::null())
@@ -246,13 +275,7 @@ pub fn poll(db: &Db) -> bool {
             continue;
         }
         let ok = exit.as_deref().map(str::trim) == Some("0");
-        let out = fs::read_to_string(dir.join("out.jsonl")).unwrap_or_default();
-        let measures = match Kind::from_name(&run.kind) {
-            Some(Kind::Bench) => parse_bench(&out),
-            Some(Kind::Batched) => parse_batched(&out),
-            Some(Kind::Server) => parse_server(&out),
-            None => Vec::new(),
-        };
+        let measures = Kind::from_name(&run.kind).map(|k| parse(k, &dir)).unwrap_or_default();
         for m in &measures {
             let _ = db.add_measure(run.id, m);
         }
@@ -261,6 +284,44 @@ pub fn poll(db: &Db) -> bool {
         changed = true;
     }
     changed
+}
+
+pub fn parse(kind: Kind, dir: &Path) -> Vec<Measure> {
+    let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap_or_default();
+    let out = read("out.jsonl");
+    match kind {
+        Kind::Bench => parse_bench(&out),
+        Kind::Batched => parse_batched(&out),
+        Kind::Server => parse_server(&out),
+        Kind::Explain => parse_explain(&read),
+    }
+}
+
+fn dispatches(perf: &str) -> Option<f64> {
+    let block = perf.rsplit("Vulkan Timings:").next().filter(|_| perf.contains("Vulkan Timings:"))?;
+    let n: u64 = block
+        .lines()
+        .take_while(|l| !l.starts_with("Total time"))
+        .filter_map(|l| l.rsplit_once(": ")?.1.split_whitespace().next()?.parse::<u64>().ok())
+        .sum();
+    (n > 0).then_some(n as f64)
+}
+
+fn parse_explain(read: &dyn Fn(&str) -> String) -> Vec<Measure> {
+    let mut out = parse_bench(&read("out.jsonl"));
+    for mut m in parse_bench(&read("nofusion.jsonl")) {
+        m.test += " no fusion";
+        out.push(m);
+    }
+    let mut fact = |test: &str, v: Option<f64>| {
+        if let Some(v) = v {
+            out.push(Measure { test: test.into(), tps: v, stddev: 0.0, raw: String::new() });
+        }
+    };
+    fact("dispatches", dispatches(&read("perf.txt")));
+    fact("dispatches no fusion", dispatches(&read("perf-nofusion.txt")));
+    fact("active GB", read("active").trim().parse::<f64>().ok().filter(|b| *b > 0.0).map(|b| b / 1e9));
+    out
 }
 
 fn lines(out: &str) -> Vec<Value> {

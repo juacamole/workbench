@@ -21,10 +21,11 @@ pub enum Tab {
     Results,
     Compare,
     History,
+    Explain,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Run, Tab::Results, Tab::Compare, Tab::History];
+    pub const ALL: [Tab; 5] = [Tab::Run, Tab::Results, Tab::Compare, Tab::History, Tab::Explain];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -32,6 +33,7 @@ impl Tab {
             Tab::Results => "results",
             Tab::Compare => "compare",
             Tab::History => "history",
+            Tab::Explain => "explain",
         }
     }
 }
@@ -85,6 +87,7 @@ pub struct App {
     pub mark_a: Option<i64>,
     pub mark_b: Option<i64>,
     pub history_test: usize,
+    pub explain_sel: usize,
     pub picker: Option<Picker>,
     pub images: HashMap<&'static str, (String, Protocol)>,
     confirm_delete: Option<i64>,
@@ -121,6 +124,7 @@ impl App {
             mark_a: None,
             mark_b: None,
             history_test: 0,
+            explain_sel: 0,
             picker: None,
             images: HashMap::new(),
             confirm_delete: None,
@@ -231,12 +235,7 @@ impl App {
         let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
         let lines: Vec<&str> = log.lines().collect();
         active.log = lines[lines.len().saturating_sub(200)..].iter().map(|s| s.to_string()).collect();
-        let out = fs::read_to_string(dir.join("out.jsonl")).unwrap_or_default();
-        active.live = match active.kind {
-            Kind::Bench => jobs::parse_bench(&out),
-            Kind::Batched => jobs::parse_batched(&out),
-            Kind::Server => jobs::parse_server(&out),
-        };
+        active.live = jobs::parse(active.kind, &dir);
         if let Ok(runs) = self.db.runs() {
             if let Some(run) = runs.iter().find(|r| r.id == active.id) {
                 active.status = run.status.clone();
@@ -333,7 +332,7 @@ impl App {
         if !self.editing() {
             match key.code {
                 KeyCode::Char('q') => return self.quit = true,
-                KeyCode::Char(c @ '1'..='4') => return self.tab = Tab::ALL[c as usize - '1' as usize],
+                KeyCode::Char(c @ '1'..='5') => return self.tab = Tab::ALL[c as usize - '1' as usize],
                 _ => {}
             }
         }
@@ -352,7 +351,19 @@ impl App {
                 }
                 _ => {}
             },
+            Tab::Explain => {
+                let n = self.explain_runs().len();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.explain_sel = self.explain_sel.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => self.explain_sel = (self.explain_sel + 1).min(n.saturating_sub(1)),
+                    _ => {}
+                }
+            }
         }
+    }
+
+    pub fn explain_runs(&self) -> Vec<&Run> {
+        self.runs.iter().filter(|r| r.kind == Kind::Explain.name() && r.status == "done").collect()
     }
 
     fn switch(&mut self, dir: i32) {

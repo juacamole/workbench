@@ -1,6 +1,8 @@
 mod app;
 mod chart;
 mod db;
+mod explain;
+mod gguf;
 mod jobs;
 mod stats;
 mod theme;
@@ -41,7 +43,8 @@ fn cli(db: &db::Db, args: &[String]) -> std::io::Result<()> {
     match args[0].as_str() {
         "models" => {
             for m in jobs::models() {
-                println!("{:30} {}", m.name, m.path);
+                let active = gguf::read(&m.path).map(|g| format!("{:6.2} GB active", gguf::active_bytes(&g) as f64 / 1e9));
+                println!("{:30} {:16} {}", m.name, active.unwrap_or_default(), m.path);
             }
             Ok(())
         }
