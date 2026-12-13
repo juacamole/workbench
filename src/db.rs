@@ -1,5 +1,6 @@
 use rusqlite::{Connection, params};
 
+#[derive(Clone)]
 pub struct Run {
     pub id: i64,
     pub started: String,

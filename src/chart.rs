@@ -60,6 +60,24 @@ pub fn bars(t: &Theme, width: u32, row_h: u32, rows: &[(f64, f64)], scale: f64) 
     img
 }
 
+pub fn stack(t: &Theme, width: u32, row_h: u32, rows: &[Vec<(f64, ratatui::style::Color)>], scale: f64) -> RgbImage {
+    let h = row_h * rows.len().max(1) as u32;
+    let mut img = RgbImage::from_pixel(width, h, px(t.base));
+    let unit = (width as f64 - 1.0) / scale.max(1e-9);
+    let pad = (row_h as f64 * 0.2) as i64;
+    for (i, segs) in rows.iter().enumerate() {
+        let y0 = (i as u32 * row_h) as i64;
+        let mut x = 0.0;
+        for (v, c) in segs {
+            let x1 = x + v.max(0.0) * unit;
+            let gap = if x1 - x > 6.0 { 2 } else { 0 };
+            fill(&mut img, x.round() as i64, y0 + pad, x1.round() as i64 - gap, y0 + row_h as i64 - pad, px(*c));
+            x = x1;
+        }
+    }
+    img
+}
+
 pub fn line(t: &Theme, width: u32, height: u32, font_px: u32, pts: &[(f64, f64)], labels: &[String]) -> RgbImage {
     let (w, h) = (width * SS, height * SS);
     let mut buf = vec![0u8; (w * h * 3) as usize];

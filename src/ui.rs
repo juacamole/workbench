@@ -10,6 +10,7 @@ use crate::{
     app::{App, Field, Tab},
     chart,
     db::Measure,
+    explain::{self, BANDWIDTH_GBS},
     theme::Theme,
 };
 
@@ -43,13 +44,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Results => results(f, app, inner),
         Tab::Compare => compare(f, app, inner),
         Tab::History => history(f, app, inner),
+        Tab::Explain => explain(f, app, inner),
     }
 
     let help = match app.tab {
         Tab::Run => "↑↓ field  ←→ change  enter start  ctrl+x stop  ctrl+u clear  ctrl+r reset args  tab switch  ctrl+c quit",
-        Tab::Results => "↑↓ select  a/b mark for compare  c compare  h history  d delete  tab/1-4 switch  q quit",
-        Tab::Compare => "s swap A/B  mark runs with a/b in results  tab/1-4 switch  q quit",
-        Tab::History => "↑↓ test  history of the run selected in results  tab/1-4 switch  q quit",
+        Tab::Results => "↑↓ select  a/b mark for compare  c compare  h history  d delete  tab/1-5 switch  q quit",
+        Tab::Compare => "s swap A/B  mark runs with a/b in results  tab/1-5 switch  q quit",
+        Tab::History => "↑↓ test  history of the run selected in results  tab/1-5 switch  q quit",
+        Tab::Explain => "↑↓ select run  start one from run with kind explain  tab/1-5 switch  q quit",
     };
     let line = match &app.message {
         Some(m) => Line::from(vec![Span::styled(format!(" {m}  "), Style::new().fg(t.yellow)), Span::styled(help, Style::new().fg(t.muted))]),
@@ -494,4 +497,153 @@ fn run_job(f: &mut Frame, app: &App, area: Rect) {
         .map(|l| Line::from(Span::styled(l.clone(), Style::new().fg(t.muted))))
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn explain(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme;
+    let runs: Vec<_> = app.explain_runs().into_iter().cloned().collect();
+    if runs.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "no explain runs yet. in run, pick kind explain and a model, then enter.",
+                Style::new().fg(t.muted),
+            )),
+            area,
+        );
+        return;
+    }
+    app.explain_sel = app.explain_sel.min(runs.len() - 1);
+    let [left, right] = Layout::horizontal([Constraint::Length(44), Constraint::Min(0)]).spacing(3).areas(area);
+    let rows = runs.iter().enumerate().map(|(i, r)| {
+        let base = if i == app.explain_sel { Style::new().bg(t.raised) } else { Style::new() };
+        Row::new(vec![
+            Cell::from(Span::styled(r.id.to_string(), Style::new().fg(t.muted))),
+            Cell::from(Span::styled(r.model.clone(), Style::new().fg(t.text))),
+            Cell::from(Span::styled(r.label.clone(), Style::new().fg(t.accent))),
+        ])
+        .style(base)
+    });
+    f.render_widget(
+        Table::new(rows, [Constraint::Length(4), Constraint::Min(16), Constraint::Length(12)])
+            .header(Row::new(vec!["id", "model", "label"]).style(Style::new().fg(t.muted)))
+            .column_spacing(1),
+        left,
+    );
+    let run = runs[app.explain_sel].clone();
+    let ms = app.db.measures(run.id).unwrap_or_default();
+    let [head, total, bar, scale, _, table, _, notes] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(2),
+        Constraint::Length(4),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(6),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(right);
+    f.render_widget(Paragraph::new(run_line(&t, "", t.text, Some(&run))), head);
+    let Some(b) = explain::breakdown(&ms) else {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "this run lacks a plain tg result or the model size. do not sweep values in explain args.",
+                Style::new().fg(t.muted),
+            )),
+            total,
+        );
+        return;
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("{:.2} t/s", b.tps), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  =  {:.1} ms per token", b.total), Style::new().fg(t.text)),
+            Span::styled(
+                format!(
+                    "    {:.0} GB/s of {BANDWIDTH_GBS:.0} GB/s ({:.0} %)",
+                    b.active_gb * b.tps,
+                    b.active_gb * b.tps / BANDWIDTH_GBS * 100.0
+                ),
+                Style::new().fg(t.muted),
+            ),
+        ])),
+        total,
+    );
+    let overhead = b.overhead.unwrap_or(0.0);
+    let base = vec![(b.floor, t.green), (overhead, t.yellow), (b.rest, t.red)];
+    let mut bars = vec![base.clone()];
+    if let Some(c) = b.context.filter(|c| *c > 0.0) {
+        let mut deep = base;
+        deep.push((c, t.blue));
+        bars.push(deep);
+    }
+    let max = b.total + b.context.unwrap_or(0.0).max(0.0);
+    let [labels, chart_area] = Layout::horizontal([Constraint::Length(9), Constraint::Min(10)]).areas(bar);
+    let row_h = bar.height / 2;
+    let names = ["ctx 0", "ctx 4k"];
+    for (i, name) in names.iter().take(bars.len()).enumerate() {
+        let r = Rect { y: labels.y + i as u16 * row_h + row_h / 2, height: 1, ..labels };
+        f.render_widget(Paragraph::new(Span::styled(*name, Style::new().fg(t.muted))), r);
+    }
+    let chart_rect = Rect { height: row_h * bars.len() as u16, ..chart_area };
+    let key = format!("explain{}-{bars:?}", run.id);
+    image(f, app, "explain", chart_rect, key, |w, _, _, ch| chart::stack(&t, w, ch * row_h as u32, &bars, max));
+    let w = chart_area.width as usize;
+    let right_label = format!("{max:.0} ms");
+    let s = format!("{:9}0{}{right_label}", "", " ".repeat(w.saturating_sub(1 + right_label.len())));
+    f.render_widget(Paragraph::new(Span::styled(s, Style::new().fg(t.muted))), scale);
+    let pct = |v: f64| format!("{:.0} %", v / b.total * 100.0);
+    let row = |color, name: &str, ms: String, share: String, note: String| {
+        Row::new(vec![
+            Cell::from(Span::styled("■", Style::new().fg(color))),
+            Cell::from(Span::styled(name.to_string(), Style::new().fg(t.text))),
+            Cell::from(Line::from(Span::styled(ms, Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Line::from(Span::styled(share, Style::new().fg(t.text))).right_aligned()),
+            Cell::from(Span::styled(note, Style::new().fg(t.muted))),
+        ])
+    };
+    let mut rows = vec![
+        row(
+            t.green,
+            "bandwidth floor",
+            format!("{:.1} ms", b.floor),
+            pct(b.floor),
+            format!("{} of weights per token at {BANDWIDTH_GBS:.0} GB/s: the hardware limit", size(b.active_gb)),
+        ),
+        match (b.overhead, b.dispatches, b.per_dispatch_us) {
+            (Some(o), Some(n), Some(c)) => row(
+                t.yellow,
+                "dispatch overhead",
+                format!("{o:.1} ms"),
+                pct(o),
+                format!("{n:.0} dispatches × {c:.1} µs, measured by turning fusion off"),
+            ),
+            _ => row(t.yellow, "dispatch overhead", "?".into(), String::new(), "not measurable for this run".into()),
+        },
+        row(
+            t.red,
+            "rest",
+            format!("{:.1} ms", b.rest),
+            pct(b.rest),
+            "shaders slower than bandwidth, plus fixed cost per token".into(),
+        ),
+    ];
+    if let Some(c) = b.context {
+        rows.push(row(t.blue, "context 4k", format!("{c:+.1} ms"), String::new(), "attention over 4096 tokens of context".into()));
+    }
+    f.render_widget(
+        Table::new(
+            rows,
+            [Constraint::Length(1), Constraint::Length(18), Constraint::Length(10), Constraint::Length(6), Constraint::Min(10)],
+        )
+        .header(Row::new(vec!["", "part", "per token", "share", ""]).style(Style::new().fg(t.muted)))
+        .column_spacing(2),
+        table,
+    );
+    let lines: Vec<Line> =
+        explain::verdict(&b).into_iter().map(|s| Line::from(Span::styled(s, Style::new().fg(t.text)))).collect();
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), notes);
+}
+
+fn size(gb: f64) -> String {
+    if gb >= 1.0 { format!("{gb:.2} GB") } else { format!("{:.0} MB", gb * 1000.0) }
 }
