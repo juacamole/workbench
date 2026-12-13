@@ -149,7 +149,7 @@ fn read_file(path: &str) -> io::Result<Gguf> {
     Ok(Gguf { meta, tensors })
 }
 
-pub fn active_bytes(g: &Gguf) -> u64 {
+fn active(g: &Gguf, measure: impl Fn(&Tensor) -> u64, routed: bool) -> u64 {
     let used = g.arch_int("expert_used_count").unwrap_or(0) as u64;
     let count = g.arch_int("expert_count").unwrap_or(0) as u64;
     let blocks = g.arch_int("block_count").unwrap_or(0);
@@ -163,14 +163,26 @@ pub fn active_bytes(g: &Gguf) -> u64 {
         })
         .map(|t| {
             if t.name == "token_embd.weight" && !tied || t.name.ends_with("_token_embd.weight") {
-                t.size / t.dims.last().copied().unwrap_or(1).max(1)
-            } else if t.name.contains("_exps") && count > 0 {
-                t.size * used / count
+                measure(t) / t.dims.last().copied().unwrap_or(1).max(1)
+            } else if routed && t.name.contains("_exps") && count > 0 {
+                measure(t) * used / count
             } else {
-                t.size
+                measure(t)
             }
         })
         .sum()
+}
+
+pub fn active_bytes(g: &Gguf) -> u64 {
+    active(g, |t| t.size, true)
+}
+
+pub fn active_params(g: &Gguf) -> u64 {
+    active(g, |t| t.dims.iter().product(), true)
+}
+
+pub fn batch_bytes(g: &Gguf) -> u64 {
+    active(g, |t| t.size, false)
 }
 
 pub fn read(path: &str) -> io::Result<Gguf> {

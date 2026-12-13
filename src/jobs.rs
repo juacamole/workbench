@@ -18,10 +18,11 @@ pub enum Kind {
     Batched,
     Server,
     Explain,
+    Sanity,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Bench, Kind::Batched, Kind::Server, Kind::Explain];
+    pub const ALL: [Kind; 5] = [Kind::Bench, Kind::Batched, Kind::Server, Kind::Explain, Kind::Sanity];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -29,6 +30,7 @@ impl Kind {
             Kind::Batched => "batched",
             Kind::Server => "server",
             Kind::Explain => "explain",
+            Kind::Sanity => "sanity",
         }
     }
 
@@ -40,7 +42,7 @@ impl Kind {
         match self {
             Kind::Bench => "-ngl 999 -fa on -p 512 -n 128",
             Kind::Batched => "-ngl 999 -fa on -c 4096 -npp 128 -ntg 64 -npl 1,2,4",
-            Kind::Explain => "-ngl 999 -fa on",
+            Kind::Explain | Kind::Sanity => "-ngl 999 -fa on",
             Kind::Server => "-n 256 -r 3 -p 'Write a C program that prints the first 20 primes.'",
         }
     }
@@ -162,7 +164,10 @@ fn server_command(spec: &Spec) -> String {
 
 const HEADROOM_KIB: u64 = 4 * 1024 * 1024;
 pub const EXPLAIN_TG: u32 = 64;
+pub const EXPLAIN_PP: u32 = 512;
 pub const EXPLAIN_DEPTH: u32 = 4096;
+const CPU_SHORT: u32 = 16;
+const CPU_LONG: u32 = 144;
 
 pub fn command(spec: &Spec) -> String {
     match spec.kind {
@@ -174,7 +179,23 @@ pub fn command(spec: &Spec) -> String {
         ),
         Kind::Server => server_command(spec),
         Kind::Explain => explain_command(spec),
+        Kind::Sanity => sanity_command(spec),
     }
+}
+
+const SANITY_PROMPT: &str = "Explain how a hash map handles collisions, with a short C example.";
+
+fn sanity_command(spec: &Spec) -> String {
+    format!(
+        "llama-completion -m {} {} -p {} -n 64 --temp 0 -s 1 -no-cnv --no-display-prompt --simple-io < /dev/null > output.txt",
+        quote(&spec.model.path),
+        spec.args,
+        quote(SANITY_PROMPT)
+    )
+}
+
+pub fn output(id: i64) -> Option<String> {
+    fs::read_to_string(job_dir(id).join("output.txt")).ok().filter(|s| !s.is_empty())
 }
 
 fn explain_command(spec: &Spec) -> String {
@@ -182,10 +203,16 @@ fn explain_command(spec: &Spec) -> String {
     let perf = "GGML_VK_PERF_LOGGER=1";
     let nofusion = "GGML_VK_DISABLE_FUSION=1";
     [
-        format!("{bench} -n {EXPLAIN_TG} -r 3 -d 0,{EXPLAIN_DEPTH}"),
+        format!("{bench} -p {EXPLAIN_PP} -n {EXPLAIN_TG} -r 3 -d 0,{EXPLAIN_DEPTH}"),
         format!("{nofusion} {bench} -n {EXPLAIN_TG} -r 3 > nofusion.jsonl"),
         format!("{perf} {bench} -n 2 -r 1 > /dev/null 2> perf.txt"),
         format!("{perf} {nofusion} {bench} -n 2 -r 1 > /dev/null 2> perf-nofusion.txt"),
+        "times > cpu0.txt".into(),
+        format!("{bench} -n {CPU_SHORT} -r 3 > /dev/null"),
+        "times > cpu1.txt".into(),
+        format!("{bench} -n {CPU_LONG} -r 3 > /dev/null"),
+        "times > cpu2.txt".into(),
+        sanity_command(spec),
     ]
     .join(" && ")
 }
@@ -203,6 +230,7 @@ fn need_kib(spec: &Spec) -> Option<u64> {
 
 fn script(dir: &Path, spec: &Spec) -> String {
     let mut s = format!("cd {}\necho $$ > pid\nprev=''\n", quote(&dir.to_string_lossy()));
+    s += "( while kill -0 $$ 2>/dev/null; do awk '/^(MemAvailable|SwapFree):/ {printf \"%s \", $2} END {print \"\"}' /proc/meminfo >> mem.txt; sleep 1; done ) &\n";
     if spec.free {
         s += "if allam status 2>/dev/null | grep -q '\"model_state\":\"loaded\"'; then\n";
         s += "  prev=$(allam status | sed -n 's/.*\"model\":\"\\([^\"]*\\)\".*/\\1/p')\n";
@@ -233,14 +261,16 @@ fn script(dir: &Path, spec: &Spec) -> String {
 pub fn start(db: &Db, spec: &Spec) -> std::io::Result<i64> {
     let cmd = command(spec);
     let id = db
-        .add_run(spec.kind.name(), &spec.label, &spec.model.name, &cmd)
+        .add_run(spec.kind.name(), &spec.label, &spec.model.name, &cmd, &fingerprint(spec.kind))
         .map_err(std::io::Error::other)?;
     let dir = job_dir(id);
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("run.sh"), script(&dir, spec))?;
     if spec.kind == Kind::Explain {
-        let active = gguf::read(&spec.model.path).map(|g| gguf::active_bytes(&g)).unwrap_or(0);
-        fs::write(dir.join("active"), active.to_string())?;
+        let active = gguf::read(&spec.model.path)
+            .map(|g| format!("{} {} {}", gguf::active_bytes(&g), gguf::active_params(&g), gguf::batch_bytes(&g)))
+            .unwrap_or_default();
+        fs::write(dir.join("active"), active)?;
     }
     Command::new("sh")
         .arg(dir.join("run.sh"))
@@ -252,7 +282,100 @@ pub fn start(db: &Db, spec: &Spec) -> std::io::Result<i64> {
     Ok(id)
 }
 
+fn which(name: &str) -> Option<PathBuf> {
+    std::env::var("PATH").ok()?.split(':').map(|d| Path::new(d).join(name)).find(|p| p.exists())
+}
+
+fn store_name(path: &Path) -> Option<String> {
+    let real = fs::canonicalize(path).ok()?;
+    let entry = real.strip_prefix("/nix/store").ok()?.components().next()?.as_os_str().to_string_lossy().to_string();
+    let (hash, name) = entry.split_once('-')?;
+    Some(format!("{name} ({})", &hash[..8.min(hash.len())]))
+}
+
+pub fn fingerprint(kind: Kind) -> String {
+    let mut out = Vec::new();
+    if let Some(name) = which("llama-bench").and_then(|p| store_name(&p)) {
+        out.push(format!("llama.cpp={name}"));
+    }
+    let icd = fs::read_to_string("/run/opengl-driver/share/vulkan/icd.d/asahi_icd.aarch64.json").unwrap_or_default();
+    if let Some(lib) = icd.split('"').find(|s| s.starts_with("/nix/store/")) {
+        if let Some(name) = store_name(Path::new(lib)) {
+            out.push(format!("mesa={name}"));
+        }
+    }
+    if let Ok(k) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        out.push(format!("kernel={}", k.trim()));
+    }
+    let mut vars: Vec<String> = std::env::vars()
+        .filter(|(k, _)| ["GGML_", "LLAMA_", "HK_"].iter().any(|p| k.starts_with(p)))
+        .map(|(k, v)| format!("env {k}={v}"))
+        .collect();
+    vars.sort();
+    out.extend(vars);
+    if kind == Kind::Server {
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let conf = fs::read_to_string(home.join(".config/allam/allam.conf")).unwrap_or_default();
+        for line in conf.lines() {
+            if let Some(v) = line.trim().strip_prefix("env").map(str::trim).and_then(|s| s.strip_prefix('=')) {
+                out.push(format!("allam {}", v.trim()));
+            }
+        }
+    }
+    out.join("\n")
+}
+
+pub fn health(id: i64, ms: &[Measure]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mem = fs::read_to_string(job_dir(id).join("mem.txt")).unwrap_or_default();
+    let rows: Vec<(f64, f64)> = mem
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().filter_map(|v| v.parse::<f64>().ok());
+            Some((it.next()? / 1048576.0, it.next()? / 1048576.0))
+        })
+        .collect();
+    if let Some(first) = rows.first() {
+        let grew = rows.iter().map(|r| first.1 - r.1).fold(0.0, f64::max);
+        if grew > 0.25 {
+            out.push(format!("swap grew by {grew:.1} GiB during the run, so numbers may be too slow"));
+        }
+        let low = rows.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+        if low < 1.0 {
+            out.push(format!("memory nearly full during the run, {low:.1} GiB free at the low point"));
+        }
+    }
+    for m in ms.iter().filter(|m| m.tps > 0.0) {
+        if m.stddev / m.tps > 0.05 {
+            out.push(format!("{} varies ±{:.0} % between repetitions", m.test, m.stddev / m.tps * 100.0));
+        }
+        let raw: Value = serde_json::from_str(&m.raw).unwrap_or_default();
+        let samples: Vec<f64> = raw["samples_ts"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+        if let (true, Some(first), Some(last)) = (samples.len() >= 3, samples.first(), samples.last()) {
+            if *last < first * 0.95 {
+                out.push(format!("{} slowed down over the run, {first:.1} to {last:.1} t/s: heat or background load", m.test));
+            }
+        }
+    }
+    out
+}
+
+pub fn env_diff(
+a: &str, b: &str) -> Vec<String> {
+    let parse = |s: &str| -> Vec<(String, String)> {
+        s.lines().map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or((l.to_string(), String::new()))).collect()
+    };
+    let (pa, pb) = (parse(a), parse(b));
+    let mut keys: Vec<String> = pa.iter().chain(&pb).map(|(k, _)| k.clone()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|k| pa.iter().find(|(x, _)| x == k).map(|p| &p.1) != pb.iter().find(|(x, _)| x == k).map(|p| &p.1))
+        .collect()
+}
+
 fn alive(dir: &Path) -> bool {
+
     match fs::read_to_string(dir.join("pid")) {
         Ok(pid) => Path::new("/proc").join(pid.trim()).exists(),
         Err(_) => true,
@@ -294,6 +417,7 @@ pub fn parse(kind: Kind, dir: &Path) -> Vec<Measure> {
         Kind::Batched => parse_batched(&out),
         Kind::Server => parse_server(&out),
         Kind::Explain => parse_explain(&read),
+        Kind::Sanity => parse_sanity(&read("log"), &read("output.txt")),
     }
 }
 
@@ -319,8 +443,39 @@ fn parse_explain(read: &dyn Fn(&str) -> String) -> Vec<Measure> {
         }
     };
     fact("dispatches", dispatches(&read("perf.txt")));
+    let cpu = |f: &str| -> Option<f64> {
+        let text = read(f);
+        let line = text.lines().nth(1)?;
+        line.split_whitespace().map(|w| {
+            let (m, s) = w.strip_suffix('s')?.split_once('m')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        }).sum()
+    };
+    if let (Some(a), Some(b), Some(c)) = (cpu("cpu0.txt"), cpu("cpu1.txt"), cpu("cpu2.txt")) {
+        let per_token = ((c - b) - (b - a)) / ((CPU_LONG - CPU_SHORT) * 3) as f64 * 1000.0;
+        fact("cpu ms per token", Some(per_token).filter(|v| *v > 0.0));
+    }
     fact("dispatches no fusion", dispatches(&read("perf-nofusion.txt")));
-    fact("active GB", read("active").trim().parse::<f64>().ok().filter(|b| *b > 0.0).map(|b| b / 1e9));
+    let active: Vec<f64> = read("active").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    let nth = |i: usize| active.get(i).copied().filter(|v| *v > 0.0).map(|v| v / 1e9);
+    fact("active GB", nth(0));
+    fact("active params B", nth(1));
+    fact("batch GB", nth(2));
+    out
+}
+
+fn parse_sanity(log: &str, output: &str) -> Vec<Measure> {
+    let tg = log
+        .lines()
+        .filter(|l| l.contains(" eval time") && !l.contains("prompt eval"))
+        .find_map(|l| l.split(',').nth(1)?.split_whitespace().next()?.parse::<f64>().ok());
+    let mut out = Vec::new();
+    if let Some(tg) = tg {
+        out.push(Measure { test: "tg".into(), tps: tg, stddev: 0.0, raw: String::new() });
+    }
+    if !output.is_empty() {
+        out.push(Measure { test: "output chars".into(), tps: output.chars().count() as f64, stddev: 0.0, raw: String::new() });
+    }
     out
 }
 

@@ -10,7 +10,7 @@ use crate::{
     app::{App, Field, Tab},
     chart,
     db::Measure,
-    explain::{self, BANDWIDTH_GBS},
+    explain::{self, BANDWIDTH_GBS, PEAK_TFLOPS},
     theme::Theme,
 };
 
@@ -123,8 +123,32 @@ fn results(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new(Span::styled("no runs yet", Style::new().fg(t.muted))), detail);
         return;
     };
-    let [head, cmd, table] =
-        Layout::vertical([Constraint::Length(2), Constraint::Length(4), Constraint::Min(0)]).areas(detail);
+    let env_lines: Vec<&str> = run.env.lines().collect();
+    let health = if run.status == "running" { Vec::new() } else { crate::jobs::health(run.id, &app.detail) };
+    let [head, cmd, table, health_area, env] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(4),
+        Constraint::Min(0),
+        Constraint::Length(health.len().max(1) as u16 + 1),
+        Constraint::Length(if env_lines.is_empty() { 0 } else { env_lines.len() as u16 + 1 }),
+    ])
+    .areas(detail);
+    let block = section(&t, "health");
+    let inner = block.inner(health_area);
+    f.render_widget(block, health_area);
+    let lines: Vec<Line> = if health.is_empty() {
+        vec![Line::from(Span::styled("no problems seen", Style::new().fg(t.green)))]
+    } else {
+        health.iter().map(|h| Line::from(Span::styled(h.clone(), Style::new().fg(t.yellow)))).collect()
+    };
+    f.render_widget(Paragraph::new(lines), inner);
+    let block = section(&t, "environment");
+    let inner = block.inner(env);
+    f.render_widget(block, env);
+    f.render_widget(
+        Paragraph::new(env_lines.iter().map(|l| Line::from(Span::styled(l.to_string(), Style::new().fg(t.muted)))).collect::<Vec<_>>()),
+        inner,
+    );
     let header = Line::from(vec![
         Span::styled(format!("run {}", run.id), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
         Span::styled(format!("  {}  {}  {}", run.kind, run.model, run.started), Style::new().fg(t.text)),
@@ -211,8 +235,35 @@ fn compare(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let a = app.mark_a.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
     let b = app.mark_b.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
-    let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
-    let [la, ca, lb, cb, _] = Layout::vertical([Constraint::Length(1); 5]).areas(head);
+    let [head, body] = Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
+    let [la, ca, lb, cb, envl, outl, healthl] = Layout::vertical([Constraint::Length(1); 7]).areas(head);
+    let sick: Vec<String> = [("A", app.mark_a), ("B", app.mark_b)]
+        .iter()
+        .filter_map(|(n, id)| {
+            let id = (*id)?;
+            let h = crate::jobs::health(id, &app.db.measures(id).unwrap_or_default());
+            (!h.is_empty()).then(|| format!("{n}: {}", h[0]))
+        })
+        .collect();
+    if !sick.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled(format!("health {}", sick.join("  ")), Style::new().fg(t.yellow))), healthl);
+    }
+    if let (Some(oa), Some(ob)) = (app.mark_a.and_then(crate::jobs::output), app.mark_b.and_then(crate::jobs::output)) {
+        let line = match oa.chars().zip(ob.chars()).position(|(x, y)| x != y).or((oa.len() != ob.len()).then(|| oa.chars().count().min(ob.chars().count()))) {
+            None => Span::styled("same output", Style::new().fg(t.green)),
+            Some(i) => Span::styled(format!("output differs from character {i} on"), Style::new().fg(t.red)),
+        };
+        f.render_widget(Paragraph::new(line), outl);
+    }
+    if let (Some(ra), Some(rb)) = (app.mark_a.and_then(|id| app.run_by_id(id)), app.mark_b.and_then(|id| app.run_by_id(id))) {
+        let diff = crate::jobs::env_diff(&ra.env, &rb.env);
+        let line = if diff.is_empty() {
+            Span::styled("same environment", Style::new().fg(t.muted))
+        } else {
+            Span::styled(format!("environment differs: {}", diff.join(", ")), Style::new().fg(t.yellow))
+        };
+        f.render_widget(Paragraph::new(line), envl);
+    }
     f.render_widget(Paragraph::new(run_line(&t, "A", t.blue, app.mark_a.and_then(|id| app.run_by_id(id)))), la);
     f.render_widget(Paragraph::new(Span::styled(a.as_ref().map(|x| x.1.clone()).unwrap_or_default(), Style::new().fg(t.muted))), ca);
     f.render_widget(Paragraph::new(run_line(&t, "B", t.magenta, app.mark_b.and_then(|id| app.run_by_id(id)))), lb);
@@ -295,7 +346,7 @@ fn history(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let (model, kind) = (run.model.clone(), run.kind.clone());
     let tests: Vec<String> = app.detail.iter().map(|m| m.test.clone()).collect();
-    let [left, right] = Layout::horizontal([Constraint::Length(48), Constraint::Min(0)]).spacing(2).areas(area);
+    let [left, right] = Layout::horizontal([Constraint::Length(76), Constraint::Min(0)]).spacing(2).areas(area);
     let [title, list, points] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(tests.len() as u16 + 1),
@@ -326,17 +377,34 @@ fn history(f: &mut Frame, app: &mut App, area: Rect) {
     let block = section(&t, "runs");
     let inner = block.inner(points);
     f.render_widget(block, points);
-    let rows = series.iter().rev().map(|(id, started, label, tps, sd)| {
+    let changed: Vec<String> = series
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if i == 0 {
+                return String::new();
+            }
+            let mut diff = crate::jobs::env_diff(&series[i - 1].5, &s.5);
+            if let (Some(a), Some(b)) = (crate::jobs::output(series[i - 1].0), crate::jobs::output(s.0)) {
+                if a != b {
+                    diff.insert(0, "OUTPUT".into());
+                }
+            }
+            diff.join(", ")
+        })
+        .collect();
+    let rows = series.iter().zip(&changed).rev().map(|((id, started, label, tps, sd, _), changed)| {
         Row::new(vec![
             Cell::from(Span::styled(id.to_string(), Style::new().fg(t.muted))),
             Cell::from(Span::styled(started.get(5..16).unwrap_or("").to_string(), Style::new().fg(t.muted))),
             Cell::from(Span::styled(label.clone(), Style::new().fg(t.accent))),
             Cell::from(Line::from(Span::styled(format!("{tps:.2}"), Style::new().fg(t.bright))).right_aligned()),
             Cell::from(Span::styled(if *sd > 0.0 { format!("±{sd:.1}") } else { String::new() }, Style::new().fg(t.muted))),
+            Cell::from(Span::styled(changed.clone(), Style::new().fg(t.yellow))),
         ])
     });
     f.render_widget(
-        Table::new(rows, [Constraint::Length(4), Constraint::Length(11), Constraint::Length(12), Constraint::Length(9), Constraint::Length(7)])
+        Table::new(rows, [Constraint::Length(4), Constraint::Length(11), Constraint::Length(12), Constraint::Length(9), Constraint::Length(7), Constraint::Min(0)])
             .column_spacing(1),
         inner,
     );
@@ -531,14 +599,16 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
     );
     let run = runs[app.explain_sel].clone();
     let ms = app.db.measures(run.id).unwrap_or_default();
-    let [head, total, bar, scale, _, table, _, notes] = Layout::vertical([
+    let [head, total, bar, scale, _, table, prompt_area, mtp_area, notes, ops_area] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(2),
         Constraint::Length(4),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(7),
+        Constraint::Length(4),
+        Constraint::Length(3),
         Constraint::Length(6),
-        Constraint::Length(1),
         Constraint::Min(0),
     ])
     .areas(right);
@@ -627,6 +697,9 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
             "shaders slower than bandwidth, plus fixed cost per token".into(),
         ),
     ];
+    if let Some(c) = b.cpu {
+        rows.push(row(t.muted, "cpu", format!("{c:.1} ms"), String::new(), "CPU work per token, all threads; it overlaps the GPU and only costs time near the total".into()));
+    }
     if let Some(c) = b.context {
         rows.push(row(t.blue, "context 4k", format!("{c:+.1} ms"), String::new(), "attention over 4096 tokens of context".into()));
     }
@@ -639,9 +712,106 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
         .column_spacing(2),
         table,
     );
-    let lines: Vec<Line> =
-        explain::verdict(&b).into_iter().map(|s| Line::from(Span::styled(s, Style::new().fg(t.text)))).collect();
+    if let Some(p) = explain::prompt(&ms) {
+        let floor = p.compute.max(p.bytes.unwrap_or(0.0));
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("prompt  ", Style::new().fg(t.muted)),
+                Span::styled(format!("{:.1} t/s", p.tps), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  =  {:.2} ms per token", p.total), Style::new().fg(t.text)),
+                Span::styled(format!("    {:.0} % of the hardware limit", floor / p.total * 100.0), Style::new().fg(t.muted)),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    "        floor {:.2} ms: 2 × {:.2} B active params at {PEAK_TFLOPS} TFLOPS{}",
+                    p.compute,
+                    p.params_b,
+                    p.bytes.map(|b| format!(", weights {b:.2} ms per token in a batch of {}", crate::jobs::EXPLAIN_PP)).unwrap_or_default()
+                ),
+                Style::new().fg(t.muted),
+            )),
+        ];
+        if let Some(d) = p.deep_tps {
+            lines.push(Line::from(Span::styled(
+                format!("        at {} tokens of context: {d:.1} t/s ({:+.0} %)", crate::jobs::EXPLAIN_DEPTH, (d / p.tps - 1.0) * 100.0),
+                Style::new().fg(t.muted),
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), Rect { y: prompt_area.y + 1, height: prompt_area.height.saturating_sub(1), ..prompt_area });
+    }
+    let server = app.runs.iter().find(|r| r.kind == "server" && r.model == run.model && r.status == "done").map(|r| r.id);
+    if let Some((sid, m)) = server.and_then(|id| Some((id, explain::mtp(&app.db.measures(id).unwrap_or_default())?))) {
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("mtp     ", Style::new().fg(t.muted)),
+                Span::styled(format!("{:.1} t/s", m.tps), Style::new().fg(t.bright).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("  =  {:.2}× plain", m.tps / b.tps), Style::new().fg(t.text)),
+                Span::styled(format!("    server run {sid}, {:.0} % of drafts accepted", m.accept * 100.0), Style::new().fg(t.muted)),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    "        {:.2} tokens per step, {:.1} ms per step vs {:.1} ms plain; all drafts accepted: {:.1} t/s",
+                    m.tokens_per_step,
+                    m.step_ms,
+                    b.total,
+                    (1.0 + m.drafts_per_step) / m.step_ms * 1000.0
+                ),
+                Style::new().fg(t.muted),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), mtp_area);
+    }
+    let mut lines: Vec<Line> = crate::jobs::health(run.id, &ms)
+        .into_iter()
+        .map(|h| Line::from(Span::styled(format!("health: {h}"), Style::new().fg(t.yellow))))
+        .collect();
+    lines.extend(explain::verdict(&b).into_iter().map(|s| Line::from(Span::styled(s, Style::new().fg(t.text)))));
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), notes);
+    let perf = std::fs::read_to_string(crate::jobs::job_dir(run.id).join("perf.txt")).unwrap_or_default();
+    explain_ops(f, &t, ops_area, &explain::ops(&perf, b.floor + b.rest), b.floor + b.rest);
+}
+
+fn explain_ops(f: &mut Frame, t: &Theme, area: Rect, ops: &[explain::Op], target: f64) {
+    if ops.is_empty() {
+        return;
+    }
+    let block = section(t, "green + red by op, estimated");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [table, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    let rows = ops.iter().map(|o| {
+        let gbs = o.bytes.filter(|_| o.ms > 0.0).map(|b| b / 1e9 / (o.ms / 1000.0));
+        let gcolor = match gbs {
+            Some(g) if g >= 200.0 => t.green,
+            Some(g) if g >= 80.0 => t.yellow,
+            Some(_) => t.red,
+            None => t.muted,
+        };
+        Row::new(vec![
+            Cell::from(Span::styled(o.name.clone(), Style::new().fg(t.text))),
+            Cell::from(Line::from(Span::styled(o.count.to_string(), Style::new().fg(t.muted))).right_aligned()),
+            Cell::from(Line::from(Span::styled(format!("{:.1} ms", o.ms), Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Line::from(Span::styled(format!("{:.0} %", o.ms / target * 100.0), Style::new().fg(t.text))).right_aligned()),
+            Cell::from(Line::from(Span::styled(o.bytes.map(|b| size(b / 1e9)).unwrap_or_default(), Style::new().fg(t.muted))).right_aligned()),
+            Cell::from(Line::from(Span::styled(gbs.map(|g| format!("{g:.0} GB/s")).unwrap_or_default(), Style::new().fg(gcolor))).right_aligned()),
+        ])
+    });
+    f.render_widget(
+        Table::new(
+            rows,
+            [Constraint::Min(24), Constraint::Length(6), Constraint::Length(9), Constraint::Length(6), Constraint::Length(9), Constraint::Length(10)],
+        )
+        .header(Row::new(vec!["op", "count", "time", "share", "weights", "speed"]).style(Style::new().fg(t.muted)))
+        .column_spacing(2),
+        table,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "from GGML_VK_PERF_LOGGER, its per-op offset removed and scaled to the measured green + red: read as shares",
+            Style::new().fg(t.muted),
+        )),
+        foot,
+    );
 }
 
 fn size(gb: f64) -> String {
