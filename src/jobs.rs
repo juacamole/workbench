@@ -18,10 +18,11 @@ pub enum Kind {
     Batched,
     Server,
     Explain,
+    Sanity,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Bench, Kind::Batched, Kind::Server, Kind::Explain];
+    pub const ALL: [Kind; 5] = [Kind::Bench, Kind::Batched, Kind::Server, Kind::Explain, Kind::Sanity];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -29,6 +30,7 @@ impl Kind {
             Kind::Batched => "batched",
             Kind::Server => "server",
             Kind::Explain => "explain",
+            Kind::Sanity => "sanity",
         }
     }
 
@@ -40,7 +42,7 @@ impl Kind {
         match self {
             Kind::Bench => "-ngl 999 -fa on -p 512 -n 128",
             Kind::Batched => "-ngl 999 -fa on -c 4096 -npp 128 -ntg 64 -npl 1,2,4",
-            Kind::Explain => "-ngl 999 -fa on",
+            Kind::Explain | Kind::Sanity => "-ngl 999 -fa on",
             Kind::Server => "-n 256 -r 3 -p 'Write a C program that prints the first 20 primes.'",
         }
     }
@@ -174,7 +176,23 @@ pub fn command(spec: &Spec) -> String {
         ),
         Kind::Server => server_command(spec),
         Kind::Explain => explain_command(spec),
+        Kind::Sanity => sanity_command(spec),
     }
+}
+
+const SANITY_PROMPT: &str = "Explain how a hash map handles collisions, with a short C example.";
+
+fn sanity_command(spec: &Spec) -> String {
+    format!(
+        "llama-completion -m {} {} -p {} -n 64 --temp 0 -s 1 -no-cnv --no-display-prompt --simple-io < /dev/null > output.txt",
+        quote(&spec.model.path),
+        spec.args,
+        quote(SANITY_PROMPT)
+    )
+}
+
+pub fn output(id: i64) -> Option<String> {
+    fs::read_to_string(job_dir(id).join("output.txt")).ok().filter(|s| !s.is_empty())
 }
 
 fn explain_command(spec: &Spec) -> String {
@@ -186,6 +204,7 @@ fn explain_command(spec: &Spec) -> String {
         format!("{nofusion} {bench} -n {EXPLAIN_TG} -r 3 > nofusion.jsonl"),
         format!("{perf} {bench} -n 2 -r 1 > /dev/null 2> perf.txt"),
         format!("{perf} {nofusion} {bench} -n 2 -r 1 > /dev/null 2> perf-nofusion.txt"),
+        sanity_command(spec),
     ]
     .join(" && ")
 }
@@ -351,6 +370,7 @@ pub fn parse(kind: Kind, dir: &Path) -> Vec<Measure> {
         Kind::Batched => parse_batched(&out),
         Kind::Server => parse_server(&out),
         Kind::Explain => parse_explain(&read),
+        Kind::Sanity => parse_sanity(&read("log"), &read("output.txt")),
     }
 }
 
@@ -378,6 +398,21 @@ fn parse_explain(read: &dyn Fn(&str) -> String) -> Vec<Measure> {
     fact("dispatches", dispatches(&read("perf.txt")));
     fact("dispatches no fusion", dispatches(&read("perf-nofusion.txt")));
     fact("active GB", read("active").trim().parse::<f64>().ok().filter(|b| *b > 0.0).map(|b| b / 1e9));
+    out
+}
+
+fn parse_sanity(log: &str, output: &str) -> Vec<Measure> {
+    let tg = log
+        .lines()
+        .filter(|l| l.contains(" eval time") && !l.contains("prompt eval"))
+        .find_map(|l| l.split(',').nth(1)?.split_whitespace().next()?.parse::<f64>().ok());
+    let mut out = Vec::new();
+    if let Some(tg) = tg {
+        out.push(Measure { test: "tg".into(), tps: tg, stddev: 0.0, raw: String::new() });
+    }
+    if !output.is_empty() {
+        out.push(Measure { test: "output chars".into(), tps: output.chars().count() as f64, stddev: 0.0, raw: String::new() });
+    }
     out
 }
 

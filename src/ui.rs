@@ -224,8 +224,15 @@ fn compare(f: &mut Frame, app: &mut App, area: Rect) {
     let t = app.theme;
     let a = app.mark_a.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
     let b = app.mark_b.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
-    let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Min(0)]).areas(area);
-    let [la, ca, lb, cb, envl] = Layout::vertical([Constraint::Length(1); 5]).areas(head);
+    let [head, body] = Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
+    let [la, ca, lb, cb, envl, outl, _] = Layout::vertical([Constraint::Length(1); 7]).areas(head);
+    if let (Some(oa), Some(ob)) = (app.mark_a.and_then(crate::jobs::output), app.mark_b.and_then(crate::jobs::output)) {
+        let line = match oa.chars().zip(ob.chars()).position(|(x, y)| x != y).or((oa.len() != ob.len()).then(|| oa.chars().count().min(ob.chars().count()))) {
+            None => Span::styled("same output", Style::new().fg(t.green)),
+            Some(i) => Span::styled(format!("output differs from character {i} on"), Style::new().fg(t.red)),
+        };
+        f.render_widget(Paragraph::new(line), outl);
+    }
     if let (Some(ra), Some(rb)) = (app.mark_a.and_then(|id| app.run_by_id(id)), app.mark_b.and_then(|id| app.run_by_id(id))) {
         let diff = crate::jobs::env_diff(&ra.env, &rb.env);
         let line = if diff.is_empty() {
@@ -351,7 +358,18 @@ fn history(f: &mut Frame, app: &mut App, area: Rect) {
     let changed: Vec<String> = series
         .iter()
         .enumerate()
-        .map(|(i, s)| if i == 0 { String::new() } else { crate::jobs::env_diff(&series[i - 1].5, &s.5).join(", ") })
+        .map(|(i, s)| {
+            if i == 0 {
+                return String::new();
+            }
+            let mut diff = crate::jobs::env_diff(&series[i - 1].5, &s.5);
+            if let (Some(a), Some(b)) = (crate::jobs::output(series[i - 1].0), crate::jobs::output(s.0)) {
+                if a != b {
+                    diff.insert(0, "OUTPUT".into());
+                }
+            }
+            diff.join(", ")
+        })
         .collect();
     let rows = series.iter().zip(&changed).rev().map(|((id, started, label, tps, sd, _), changed)| {
         Row::new(vec![
