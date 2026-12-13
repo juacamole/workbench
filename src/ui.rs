@@ -531,7 +531,7 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
     );
     let run = runs[app.explain_sel].clone();
     let ms = app.db.measures(run.id).unwrap_or_default();
-    let [head, total, bar, scale, _, table, _, notes] = Layout::vertical([
+    let [head, total, bar, scale, _, table, _, notes, ops_area] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(2),
         Constraint::Length(4),
@@ -539,6 +539,7 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(1),
         Constraint::Length(6),
         Constraint::Length(1),
+        Constraint::Length(4),
         Constraint::Min(0),
     ])
     .areas(right);
@@ -642,6 +643,51 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
     let lines: Vec<Line> =
         explain::verdict(&b).into_iter().map(|s| Line::from(Span::styled(s, Style::new().fg(t.text)))).collect();
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), notes);
+    let perf = std::fs::read_to_string(crate::jobs::job_dir(run.id).join("perf.txt")).unwrap_or_default();
+    explain_ops(f, &t, ops_area, &explain::ops(&perf, b.floor + b.rest), b.floor + b.rest);
+}
+
+fn explain_ops(f: &mut Frame, t: &Theme, area: Rect, ops: &[explain::Op], target: f64) {
+    if ops.is_empty() {
+        return;
+    }
+    let block = section(t, "green + red by op, estimated");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [table, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    let rows = ops.iter().map(|o| {
+        let gbs = o.bytes.filter(|_| o.ms > 0.0).map(|b| b / 1e9 / (o.ms / 1000.0));
+        let gcolor = match gbs {
+            Some(g) if g >= 200.0 => t.green,
+            Some(g) if g >= 80.0 => t.yellow,
+            Some(_) => t.red,
+            None => t.muted,
+        };
+        Row::new(vec![
+            Cell::from(Span::styled(o.name.clone(), Style::new().fg(t.text))),
+            Cell::from(Line::from(Span::styled(o.count.to_string(), Style::new().fg(t.muted))).right_aligned()),
+            Cell::from(Line::from(Span::styled(format!("{:.1} ms", o.ms), Style::new().fg(t.bright))).right_aligned()),
+            Cell::from(Line::from(Span::styled(format!("{:.0} %", o.ms / target * 100.0), Style::new().fg(t.text))).right_aligned()),
+            Cell::from(Line::from(Span::styled(o.bytes.map(|b| size(b / 1e9)).unwrap_or_default(), Style::new().fg(t.muted))).right_aligned()),
+            Cell::from(Line::from(Span::styled(gbs.map(|g| format!("{g:.0} GB/s")).unwrap_or_default(), Style::new().fg(gcolor))).right_aligned()),
+        ])
+    });
+    f.render_widget(
+        Table::new(
+            rows,
+            [Constraint::Min(24), Constraint::Length(6), Constraint::Length(9), Constraint::Length(6), Constraint::Length(9), Constraint::Length(10)],
+        )
+        .header(Row::new(vec!["op", "count", "time", "share", "weights", "speed"]).style(Style::new().fg(t.muted)))
+        .column_spacing(2),
+        table,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "from GGML_VK_PERF_LOGGER, its per-op offset removed and scaled to the measured green + red: read as shares",
+            Style::new().fg(t.muted),
+        )),
+        foot,
+    );
 }
 
 fn size(gb: f64) -> String {

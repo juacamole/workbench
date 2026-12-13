@@ -48,6 +48,12 @@ An `explain` run splits the time per generated token into parts:
   token (submits, sync, CPU).
 - **context**: the extra time per token at 4096 tokens of context.
 
+Below the bar, green + red are split by op type. `GGML_VK_PERF_LOGGER` gives every op with its
+shape and count, but its timestamps carry a fixed offset per op (about 16 µs on Honeykrisp). The
+smallest per-op time is taken as that offset and removed, and the rest is scaled so the ops add up
+to the measured green + red. Read the times as shares. For matmuls the weight bytes come from the
+shape and quant type, which gives each op its own GB/s against the 310 GB/s limit.
+
 The job adds `-p`, `-n`, `-r` and `-d` itself, so leave them out of the args, and do not sweep
 values. GPU timestamps on Honeykrisp are not reliable, so only wall-clock time is used. On tiny
 models the noise is larger than the fusion effect, and the overhead stays unmeasured.

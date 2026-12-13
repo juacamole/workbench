@@ -67,3 +67,85 @@ pub fn verdict(b: &Breakdown) -> Vec<String> {
     }
     out
 }
+
+pub struct Op {
+    pub name: String,
+    pub count: u64,
+    pub ms: f64,
+    pub bytes: Option<f64>,
+}
+
+fn bits(ty: &str) -> Option<f64> {
+    Some(match ty {
+        "f32" => 32.0,
+        "f16" | "bf16" => 16.0,
+        "q8_0" => 8.5,
+        "q6_K" => 6.5625,
+        "q5_0" | "q5_K" => 5.5,
+        "q5_1" => 6.0,
+        "q4_0" | "q4_K" | "iq4_nl" | "iq4_xs" => 4.5,
+        "q4_1" => 5.0,
+        "q3_K" => 3.4375,
+        "q2_K" => 2.625,
+        _ => return None,
+    })
+}
+
+fn weight_bytes(words: &[&str]) -> Option<f64> {
+    let ty = words.iter().find_map(|w| bits(w))?;
+    let get = |k: &str| words.iter().find_map(|w| w.strip_prefix(k)?.parse::<f64>().ok());
+    let (m, k) = (get("m=")?, get("k=")?);
+    let experts = if words.iter().any(|w| w.starts_with("MUL_MAT_ID")) { get("n=")? } else { 1.0 };
+    Some(m * k * experts * ty / 8.0)
+}
+
+pub fn ops(perf: &str, target_ms: f64) -> Vec<Op> {
+    let Some(block) = perf.rsplit("Vulkan Timings:").next().filter(|_| perf.contains("Vulkan Timings:")) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in block.lines().take_while(|l| !l.starts_with("Total time")) {
+        let Some((desc, stats)) = line.rsplit_once(": ") else { continue };
+        let s: Vec<&str> = stats.split_whitespace().collect();
+        let (Some(n), Some(us)) = (s.first().and_then(|v| v.parse::<u64>().ok()), s.get(2).and_then(|v| v.parse::<f64>().ok()))
+        else {
+            continue;
+        };
+        let words: Vec<&str> = desc.split_whitespace().collect();
+        let name = words
+            .iter()
+            .filter(|w| !w.contains('='))
+            .map(|w| match w.split_once('(') {
+                Some((op, _)) if op.chars().all(|c| c.is_ascii_uppercase() || c == '_') => op,
+                Some(_) => "",
+                None => w,
+            })
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>();
+        let mut name = name;
+        name.dedup();
+        let name = name.join(" ");
+        rows.push((name, n, us, weight_bytes(&words).map(|b| b * n as f64)));
+    }
+    let offset = rows.iter().map(|r| r.2).fold(f64::INFINITY, f64::min);
+    let mut out: Vec<Op> = Vec::new();
+    for (name, n, us, bytes) in rows {
+        let ms = (us - offset).max(0.0) * n as f64 / 1000.0;
+        match out.iter_mut().find(|o| o.name == name) {
+            Some(o) => {
+                o.count += n;
+                o.ms += ms;
+                o.bytes = o.bytes.zip(bytes).map(|(a, b)| a + b);
+            }
+            None => out.push(Op { name, count: n, ms, bytes }),
+        }
+    }
+    let sum: f64 = out.iter().map(|o| o.ms).sum();
+    if sum > 0.0 {
+        for o in &mut out {
+            o.ms *= target_ms / sum;
+        }
+    }
+    out.sort_by(|a, b| b.ms.total_cmp(&a.ms));
+    out
+}
