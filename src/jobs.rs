@@ -229,6 +229,7 @@ fn need_kib(spec: &Spec) -> Option<u64> {
 
 fn script(dir: &Path, spec: &Spec) -> String {
     let mut s = format!("cd {}\necho $$ > pid\nprev=''\n", quote(&dir.to_string_lossy()));
+    s += "( while kill -0 $$ 2>/dev/null; do awk '/^(MemAvailable|SwapFree):/ {printf \"%s \", $2} END {print \"\"}' /proc/meminfo >> mem.txt; sleep 1; done ) &\n";
     if spec.free {
         s += "if allam status 2>/dev/null | grep -q '\"model_state\":\"loaded\"'; then\n";
         s += "  prev=$(allam status | sed -n 's/.*\"model\":\"\\([^\"]*\\)\".*/\\1/p')\n";
@@ -321,7 +322,43 @@ pub fn fingerprint(kind: Kind) -> String {
     out.join("\n")
 }
 
-pub fn env_diff(a: &str, b: &str) -> Vec<String> {
+pub fn health(id: i64, ms: &[Measure]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mem = fs::read_to_string(job_dir(id).join("mem.txt")).unwrap_or_default();
+    let rows: Vec<(f64, f64)> = mem
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().filter_map(|v| v.parse::<f64>().ok());
+            Some((it.next()? / 1048576.0, it.next()? / 1048576.0))
+        })
+        .collect();
+    if let Some(first) = rows.first() {
+        let grew = rows.iter().map(|r| first.1 - r.1).fold(0.0, f64::max);
+        if grew > 0.25 {
+            out.push(format!("swap grew by {grew:.1} GiB during the run, so numbers may be too slow"));
+        }
+        let low = rows.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+        if low < 1.0 {
+            out.push(format!("memory nearly full during the run, {low:.1} GiB free at the low point"));
+        }
+    }
+    for m in ms.iter().filter(|m| m.tps > 0.0) {
+        if m.stddev / m.tps > 0.05 {
+            out.push(format!("{} varies ±{:.0} % between repetitions", m.test, m.stddev / m.tps * 100.0));
+        }
+        let raw: Value = serde_json::from_str(&m.raw).unwrap_or_default();
+        let samples: Vec<f64> = raw["samples_ts"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+        if let (true, Some(first), Some(last)) = (samples.len() >= 3, samples.first(), samples.last()) {
+            if *last < first * 0.95 {
+                out.push(format!("{} slowed down over the run, {first:.1} to {last:.1} t/s: heat or background load", m.test));
+            }
+        }
+    }
+    out
+}
+
+pub fn env_diff(
+a: &str, b: &str) -> Vec<String> {
     let parse = |s: &str| -> Vec<(String, String)> {
         s.lines().map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or((l.to_string(), String::new()))).collect()
     };

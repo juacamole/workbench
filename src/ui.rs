@@ -124,13 +124,24 @@ fn results(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let env_lines: Vec<&str> = run.env.lines().collect();
-    let [head, cmd, table, env] = Layout::vertical([
+    let health = if run.status == "running" { Vec::new() } else { crate::jobs::health(run.id, &app.detail) };
+    let [head, cmd, table, health_area, env] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(4),
         Constraint::Min(0),
+        Constraint::Length(health.len().max(1) as u16 + 1),
         Constraint::Length(if env_lines.is_empty() { 0 } else { env_lines.len() as u16 + 1 }),
     ])
     .areas(detail);
+    let block = section(&t, "health");
+    let inner = block.inner(health_area);
+    f.render_widget(block, health_area);
+    let lines: Vec<Line> = if health.is_empty() {
+        vec![Line::from(Span::styled("no problems seen", Style::new().fg(t.green)))]
+    } else {
+        health.iter().map(|h| Line::from(Span::styled(h.clone(), Style::new().fg(t.yellow)))).collect()
+    };
+    f.render_widget(Paragraph::new(lines), inner);
     let block = section(&t, "environment");
     let inner = block.inner(env);
     f.render_widget(block, env);
@@ -225,7 +236,18 @@ fn compare(f: &mut Frame, app: &mut App, area: Rect) {
     let a = app.mark_a.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
     let b = app.mark_b.and_then(|id| app.run_by_id(id)).map(|r| (r.id, r.command.clone()));
     let [head, body] = Layout::vertical([Constraint::Length(7), Constraint::Min(0)]).areas(area);
-    let [la, ca, lb, cb, envl, outl, _] = Layout::vertical([Constraint::Length(1); 7]).areas(head);
+    let [la, ca, lb, cb, envl, outl, healthl] = Layout::vertical([Constraint::Length(1); 7]).areas(head);
+    let sick: Vec<String> = [("A", app.mark_a), ("B", app.mark_b)]
+        .iter()
+        .filter_map(|(n, id)| {
+            let id = (*id)?;
+            let h = crate::jobs::health(id, &app.db.measures(id).unwrap_or_default());
+            (!h.is_empty()).then(|| format!("{n}: {}", h[0]))
+        })
+        .collect();
+    if !sick.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled(format!("health {}", sick.join("  ")), Style::new().fg(t.yellow))), healthl);
+    }
     if let (Some(oa), Some(ob)) = (app.mark_a.and_then(crate::jobs::output), app.mark_b.and_then(crate::jobs::output)) {
         let line = match oa.chars().zip(ob.chars()).position(|(x, y)| x != y).or((oa.len() != ob.len()).then(|| oa.chars().count().min(ob.chars().count()))) {
             None => Span::styled("same output", Style::new().fg(t.green)),
@@ -585,7 +607,7 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(1),
         Constraint::Length(7),
         Constraint::Length(1),
-        Constraint::Length(4),
+        Constraint::Length(6),
         Constraint::Min(0),
     ])
     .areas(right);
@@ -689,8 +711,11 @@ fn explain(f: &mut Frame, app: &mut App, area: Rect) {
         .column_spacing(2),
         table,
     );
-    let lines: Vec<Line> =
-        explain::verdict(&b).into_iter().map(|s| Line::from(Span::styled(s, Style::new().fg(t.text)))).collect();
+    let mut lines: Vec<Line> = crate::jobs::health(run.id, &ms)
+        .into_iter()
+        .map(|h| Line::from(Span::styled(format!("health: {h}"), Style::new().fg(t.yellow))))
+        .collect();
+    lines.extend(explain::verdict(&b).into_iter().map(|s| Line::from(Span::styled(s, Style::new().fg(t.text)))));
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), notes);
     let perf = std::fs::read_to_string(crate::jobs::job_dir(run.id).join("perf.txt")).unwrap_or_default();
     explain_ops(f, &t, ops_area, &explain::ops(&perf, b.floor + b.rest), b.floor + b.rest);
